@@ -88,8 +88,24 @@ import {
 import {
   ResumableRepairService,
   RepairJobNotFoundError,
+  RepairJobAlreadyCompletedError,
   type RepairPhase,
 } from '../ops/resumable-repair.service';
+import {
+  DerivedProjectionReplayService,
+  DerivedReplayInProgressError,
+  NothingToRollBackDerivedError,
+  UnknownDerivedProjectorVersionError,
+  defaultInvoiceStatsProjection,
+} from '../ops/derived-projection-replay';
+import {
+  CheckpointNotFoundError,
+  CheckpointNotInDoubtError,
+  MemoryCheckpointStore,
+  resolveInDoubtCheckpoint,
+  type CheckpointState,
+  type CheckpointStore,
+} from '../recovery/side-effect-checkpoint';
 import { pool } from '../config/database';
 import { PublicStatusError, PublicStatusService, publicStatusService } from '../ops/public-status';
 import { RolloutGuard, RolloutGuardError, rolloutGuard } from '../config/rollout-guard';
@@ -122,6 +138,10 @@ export interface OpsRouterOptions {
   adminConfig?: AdminConfigService;
   /** Search-index event replay (#290). Defaults to the live index and audit trail. */
   replay?: ProjectionReplayService;
+  /** Derived invoice-stats event replay (#474). Defaults to the process stats projection and audit trail. */
+  derivedReplay?: DerivedProjectionReplayService;
+  /** Side-effect checkpoint store for operator inspection and in_doubt resolution (#473). */
+  checkpoints?: CheckpointStore;
   /** Resumable record repair service for orphaned and inconsistent records. */
   repairService?: ResumableRepairService;
   /** Historical trend export service. */
@@ -231,6 +251,14 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
       index: defaultSearchIndex,
       events: () => auditStore.listChronological(),
     });
+  const derivedReplay =
+    options.derivedReplay ??
+    new DerivedProjectionReplayService({
+      storage: options.storage,
+      projection: defaultInvoiceStatsProjection,
+      events: () => auditStore.listChronological(),
+    });
+  const checkpoints = options.checkpoints ?? new MemoryCheckpointStore();
   const repairService = options.repairService ?? new ResumableRepairService({ db: pool });
   const trendExport =
     options.trendExport ??
@@ -918,6 +946,145 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     }
   });
 
+  // Versioned event replay for the derived invoice-stats projection (#474). Dry run by default.
+  router.post('/ops/projections/invoice-stats/replay', admin, async (req, res, next) => {
+    const dryRun = req.body?.dryRun !== false;
+    const version = req.body?.projectorVersion;
+    if (version !== undefined && !Number.isSafeInteger(version)) {
+      return fail(res, req, 400, 'INVALID_PROJECTOR_VERSION', 'projectorVersion must be an integer');
+    }
+    try {
+      const report = await derivedReplay.replay({ dryRun, projectorVersion: version });
+      if (report.outcome === 'refused') {
+        return res.status(409).json({
+          ...apiFailure(`Derived replay not applied: ${report.reasons.join('; ')}`, {
+            code: 'REPLAY_REFUSED',
+            correlationId: req.correlationId,
+          }),
+          data: report,
+        });
+      }
+      if (report.outcome === 'applied') {
+        auditStore.recordEvent({
+          action: 'MAINTAINER_ACTION',
+          actor: { type: 'maintainer', id: 'ops-admin' },
+          scope: { entityType: 'system', entityId: 'invoice_stats' },
+          reason: 'Derived invoice_stats projection rebuilt by event replay',
+          metadata: {
+            projectorVersion: report.projectorVersion,
+            previousProjectorVersion: report.previousProjectorVersion,
+            events: report.events.total,
+            diff: report.diff,
+          },
+          correlationId: req.correlationId,
+        });
+      }
+      res.json({ success: true, data: report, correlationId: req.correlationId });
+    } catch (err) {
+      if (err instanceof UnknownDerivedProjectorVersionError) {
+        return fail(res, req, 400, 'INVALID_PROJECTOR_VERSION', err.message);
+      }
+      if (err instanceof DerivedReplayInProgressError) {
+        return fail(res, req, 409, 'REPLAY_IN_PROGRESS', err.message);
+      }
+      next(err);
+    }
+  });
+
+  router.post('/ops/projections/invoice-stats/rollback', admin, (req, res) => {
+    try {
+      const result = derivedReplay.rollback();
+      auditStore.recordEvent({
+        action: 'MAINTAINER_ACTION',
+        actor: { type: 'maintainer', id: 'ops-admin' },
+        scope: { entityType: 'system', entityId: 'invoice_stats' },
+        reason: 'Derived invoice_stats replay rolled back',
+        metadata: result,
+        correlationId: req.correlationId,
+      });
+      res.json({ success: true, data: result, correlationId: req.correlationId });
+    } catch (err) {
+      if (err instanceof NothingToRollBackDerivedError) {
+        return fail(res, req, 409, 'NOTHING_TO_ROLL_BACK', err.message);
+      }
+      throw err;
+    }
+  });
+
+  // -- Durable side-effect checkpoints inspection & resolution (#473) -------
+
+  const VALID_CHECKPOINT_STATES = new Set<CheckpointState>(['started', 'succeeded', 'failed', 'in_doubt']);
+
+  router.get('/ops/checkpoints', admin, async (req, res, next) => {
+    try {
+      const rawState = typeof req.query.state === 'string' ? req.query.state : undefined;
+      if (rawState && !VALID_CHECKPOINT_STATES.has(rawState as CheckpointState)) {
+        return fail(res, req, 400, 'INVALID_STATUS', `state must be one of ${[...VALID_CHECKPOINT_STATES].join(', ')}`);
+      }
+      const effect = typeof req.query.effect === 'string' && req.query.effect.trim() ? req.query.effect.trim() : undefined;
+      const limit = typeof req.query.limit === 'string' ? Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200) : 50;
+      const items = checkpoints.list
+        ? await checkpoints.list({
+            state: rawState as CheckpointState | undefined,
+            effect,
+            limit,
+          })
+        : [];
+      res.json({ success: true, data: items, correlationId: req.correlationId });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/ops/checkpoints/:key', admin, async (req, res, next) => {
+    try {
+      const cp = await checkpoints.get(req.params.key);
+      if (!cp) return fail(res, req, 404, 'CHECKPOINT_NOT_FOUND', `Checkpoint ${req.params.key} was not found`);
+      res.json({ success: true, data: cp, correlationId: req.correlationId });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/ops/checkpoints/:key/resolve', admin, async (req, res, next) => {
+    try {
+      const resolution = req.body?.resolution;
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
+      if ((resolution !== 'succeeded' && resolution !== 'failed') || !reason) {
+        return fail(
+          res,
+          req,
+          400,
+          'INVALID_CHECKPOINT_RESOLUTION',
+          'resolution ("succeeded" or "failed") and a non-empty reason are required'
+        );
+      }
+      const resolved = await resolveInDoubtCheckpoint(checkpoints, {
+        key: req.params.key,
+        resolution,
+        reason,
+        result: req.body?.result,
+      });
+      auditStore.recordEvent({
+        action: 'MAINTAINER_ACTION',
+        actor: { type: 'maintainer', id: 'ops-admin' },
+        scope: { entityType: 'system', entityId: resolved.key },
+        reason: `Resolved in_doubt checkpoint as ${resolution}: ${reason}`,
+        metadata: { effect: resolved.effect, attempt: resolved.attempt, resolution },
+        correlationId: req.correlationId,
+      });
+      res.json({ success: true, data: resolved, correlationId: req.correlationId });
+    } catch (err) {
+      if (err instanceof CheckpointNotFoundError) {
+        return fail(res, req, 404, 'CHECKPOINT_NOT_FOUND', err.message);
+      }
+      if (err instanceof CheckpointNotInDoubtError) {
+        return fail(res, req, 409, 'CHECKPOINT_NOT_IN_DOUBT', err.message);
+      }
+      next(err);
+    }
+  });
+
   // Synthetic journey monitor for critical workflow (Issue #264 / #391)
   router.post('/ops/synthetic-journey/run', admin, async (req, res, next) => {
     try {
@@ -1015,6 +1182,38 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     } catch (err) {
       if (err instanceof RepairJobNotFoundError) {
         return fail(res, req, 404, 'REPAIR_JOB_NOT_FOUND', err.message);
+      }
+      next(err);
+    }
+  });
+
+  router.post('/ops/repair-records/jobs/:id/cancel', admin, async (req, res, next) => {
+    try {
+      const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 255) : undefined;
+      const reason = rawReason || 'Cancelled by administrator';
+      const report = await repairService.cancelRepairJob(req.params.id, reason);
+
+      auditStore.recordEvent({
+        action: 'MAINTAINER_ACTION',
+        actor: { type: 'maintainer', id: 'ops-admin' },
+        scope: { entityType: 'system', entityId: report.jobId },
+        reason: `Record repair job cancelled: ${reason}`,
+        metadata: {
+          jobId: report.jobId,
+          status: report.status,
+          phase: report.currentPhase,
+          cursor: report.cursor,
+        },
+        correlationId: req.correlationId,
+      });
+
+      res.json({ success: true, data: report, correlationId: req.correlationId });
+    } catch (err) {
+      if (err instanceof RepairJobNotFoundError) {
+        return fail(res, req, 404, 'REPAIR_JOB_NOT_FOUND', err.message);
+      }
+      if (err instanceof RepairJobAlreadyCompletedError) {
+        return fail(res, req, 409, 'REPAIR_JOB_ALREADY_COMPLETED', err.message);
       }
       next(err);
     }

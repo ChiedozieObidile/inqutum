@@ -67,3 +67,12 @@ This query is served by the partial index `idx_side_effect_checkpoints_open`.
 - **Replaced shortcut:** `EmailDeliveryService.deliver` no longer short-circuits on the in-memory delivery log, which matched on the key alone. The checkpoint replays the first result for the same key and payload, so retries still never resend.
 - **CORS:** allows the `Idempotency-Key` request header.
 - **Rollback:** revert the code. The table is additive and may be dropped afterwards with `DROP TABLE side_effect_checkpoints;`.
+
+## Operator Inspection & `in_doubt` Resolution API (#473)
+
+Instead of issuing raw SQL updates, maintainers can inspect and resolve `in_doubt` checkpoints through audited admin endpoints (`Authorization: Bearer $JOBS_ADMIN_TOKEN`):
+
+- `GET /api/ops/checkpoints?state=in_doubt&effect=&limit=` — lists checkpoints newest-updated first.
+- `GET /api/ops/checkpoints/:key` — inspects a single checkpoint (`404 CHECKPOINT_NOT_FOUND` if absent).
+- `POST /api/ops/checkpoints/:key/resolve` — atomically transitions an `in_doubt` checkpoint to `succeeded` (with optional `result`) or `failed` (unlocking safe retry), requiring a non-empty `reason`. Returns `400 INVALID_CHECKPOINT_RESOLUTION` for invalid payloads and `409 CHECKPOINT_NOT_IN_DOUBT` if the checkpoint is not currently `in_doubt`. Every resolution is recorded in the audit trail as `MAINTAINER_ACTION`.
+- Programmatic helper: `resolveInDoubtCheckpoint(store, { key, resolution, reason, result })`, backed by `list()` and `resolveInDoubt()` on both `MemoryCheckpointStore` and `PostgresCheckpointStore` (optional on `CheckpointStore` to preserve backward compatibility).

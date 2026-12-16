@@ -210,6 +210,12 @@ cursor. These semantics are pinned by
 | `POST` | `/api/ops/stale-projections/repair` | `admin` | 200, 401, 403 | Automate repair recommendations for detected projection drift. |
 | `POST` | `/api/ops/projections/search-index/replay` | `admin` | 200, 400, 401, 403, 409 | Rebuild the search index by replaying the audit trail through a versioned projector. Dry run by default. |
 | `POST` | `/api/ops/projections/search-index/rollback` | `admin` | 200, 401, 403, 409 | Restore the search index that the last applied replay replaced. |
+| `POST` | `/api/ops/projections/invoice-stats/replay` | `admin` | 200, 400, 401, 403, 409 | Rebuild the derived invoice-stats projection by replaying the audit trail through a versioned projector. Dry run by default. |
+| `POST` | `/api/ops/projections/invoice-stats/rollback` | `admin` | 200, 401, 403, 409 | Restore the derived invoice-stats projection that the last applied replay replaced. |
+| `GET` | `/api/ops/checkpoints` | `admin` | 200, 400, 401, 403 | List durable side-effect checkpoints filtered by state or effect. |
+| `GET` | `/api/ops/checkpoints/:key` | `admin` | 200, 401, 403, 404 | Inspect a single durable side-effect checkpoint by key. |
+| `POST` | `/api/ops/checkpoints/:key/resolve` | `admin` | 200, 400, 401, 403, 404, 409 | Resolve an in_doubt side-effect checkpoint to succeeded or failed with an operator reason. |
+| `POST` | `/api/ops/repair-records/jobs/:id/cancel` | `admin` | 200, 401, 403, 404, 409 | Cooperatively cancel a resumable record repair job, running registered cleanups and preserving its checkpoint cursor. |
 | `POST` | `/api/ops/synthetic-journey/run` | `admin` | 200, 401, 403, 503 | Run synthetic journey monitor across critical workflow with latency and dependency blame. |
 | `POST` | `/api/ops/snapshot-restore/verify` | `admin` | 200, 401, 403, 422 | Verify snapshot restore package against data invariants and rebuild derived indexes. |
 | `POST` | `/api/ops/policy/dry-run` | `admin` | 200, 400, 401, 403, 503 | Dry-run a validated policy proposal: totals plus a paginated preview of affected records. |
