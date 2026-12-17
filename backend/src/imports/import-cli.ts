@@ -46,6 +46,7 @@ function parseArgs(argv: string[]): {
   snapshot?: string;
   rollback?: string;
   json: boolean;
+  requireProvenance: boolean;
 } {
   const args: {
     file?: string;
@@ -54,11 +55,13 @@ function parseArgs(argv: string[]): {
     snapshot?: string;
     rollback?: string;
     json: boolean;
-  } = { apply: false, onError: 'abort', json: false };
+    requireProvenance: boolean;
+  } = { apply: false, onError: 'abort', json: false, requireProvenance: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === '--apply') args.apply = true;
     else if (arg === '--json') args.json = true;
+    else if (arg === '--require-provenance') args.requireProvenance = true;
     else if (arg === '--file') args.file = argv[++i];
     else if (arg === '--snapshot') args.snapshot = argv[++i];
     else if (arg === '--rollback') args.rollback = argv[++i];
@@ -100,7 +103,10 @@ Options:
                     invalid; skip imports the valid rows and reports the rest.
   --snapshot <path> Where to write the undo file. Defaults to <file>.snapshot.json
                     when --apply is used.
-  --rollback <path> Undo a previously applied import.
+  --rollback <path> Undo a previously applied import. The snapshot's
+                    SHA-256 provenance is verified first when present.
+  --require-provenance
+                    Refuse to roll back a legacy snapshot without provenance.
   --json            Machine-readable output, for CI.
 
 Columns:
@@ -159,7 +165,12 @@ export async function runImportCli(argv: string[]): Promise<number> {
   if (args.rollback) {
     const snapshot = JSON.parse(fs.readFileSync(args.rollback, 'utf-8')) as ImportSnapshot;
     const cancel = cancelOnSignal();
-    const outcome = await rollbackImport({ connect: () => pool.connect() }, snapshot, cancel.signal).finally(cancel.dispose);
+    const outcome = await rollbackImport(
+      { connect: () => pool.connect() },
+      snapshot,
+      cancel.signal,
+      { requireProvenance: args.requireProvenance }
+    ).finally(cancel.dispose);
     console.log(
       `Rolled back ${snapshot.source ?? 'import'}: ${outcome.restored} row(s) restored, ${outcome.deleted} deleted.`
     );
