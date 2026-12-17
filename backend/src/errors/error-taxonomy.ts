@@ -599,6 +599,50 @@ export const DOMAIN_ERROR_TAXONOMY: Record<string, DomainErrorDefinition> = {
       'Start a new repair job if the old one was pruned.',
     ],
   },
+  REPAIR_JOB_ALREADY_COMPLETED: {
+    code: 'REPAIR_JOB_ALREADY_COMPLETED',
+    category: 'LIFECYCLE',
+    httpStatus: 409,
+    retryable: false,
+    userSafeMessage: 'Completed repair jobs cannot be cancelled',
+    recoveryAction: 'Inspect the completed repair job report; no cancellation is needed.',
+    remediation: [
+      'Call GET /api/ops/repair-records/jobs/:id to review the completed summary.',
+    ],
+  },
+  CHECKPOINT_NOT_FOUND: {
+    code: 'CHECKPOINT_NOT_FOUND',
+    category: 'NOT_FOUND',
+    httpStatus: 404,
+    retryable: false,
+    userSafeMessage: 'Side-effect checkpoint not found',
+    recoveryAction: 'List open checkpoints via GET /api/ops/checkpoints to verify the key.',
+    remediation: [
+      'Call GET /api/ops/checkpoints to inspect existing checkpoint keys.',
+    ],
+  },
+  CHECKPOINT_NOT_IN_DOUBT: {
+    code: 'CHECKPOINT_NOT_IN_DOUBT',
+    category: 'LIFECYCLE',
+    httpStatus: 409,
+    retryable: false,
+    userSafeMessage: 'Only in_doubt checkpoints can be manually resolved',
+    recoveryAction: 'Inspect the checkpoint state before retrying or resolving.',
+    remediation: [
+      'Call GET /api/ops/checkpoints/:key to check the current state.',
+    ],
+  },
+  INVALID_CHECKPOINT_RESOLUTION: {
+    code: 'INVALID_CHECKPOINT_RESOLUTION',
+    category: 'VALIDATION',
+    httpStatus: 400,
+    retryable: false,
+    userSafeMessage: 'Invalid checkpoint resolution payload',
+    recoveryAction: 'Provide resolution ("succeeded" or "failed") and a non-empty reason.',
+    remediation: [
+      'Set resolution to "succeeded" or "failed" and include an operator reason.',
+    ],
+  },
   REFERENCE_NOT_FOUND: {
     code: 'REFERENCE_NOT_FOUND',
     category: 'NOT_FOUND',

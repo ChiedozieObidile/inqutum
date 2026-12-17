@@ -59,3 +59,23 @@ version that produced it.
 - Two new admin routes are declared in `API_CONTRACT` and `API_CONTRACTS.md`.
 - `MemoryAuditStore.listChronological()`, `hashEvent` (now exported), and `PermissionAwareSearchIndex.exportRecords()` / `replaceAll()` are additive.
 - No schema change. Roll back by reverting the commit.
+
+## Derived `invoice_stats` Projection Replay (#474)
+
+Module: [`backend/src/ops/derived-projection-replay.ts`](../backend/src/ops/derived-projection-replay.ts).
+
+Extends versioned event replay to derived per-seller invoice statistics (`InvoiceStatsProjectionStore`) with immutable projector versions:
+
+- **v1:** projects core `InvoiceStats` fields (`total_invoices`, `paid_invoices`, `pending_invoices`, `actionable_invoices`, `expired_invoices`, `revenue_by_asset`).
+- **v2 (latest default):** extends v1 with `cancelled_invoices`, `lastEventId`, and `lastEventAt` metadata per seller.
+
+### Endpoints (admin, `Authorization: Bearer $JOBS_ADMIN_TOKEN`)
+
+| Request | Result |
+|---------|--------|
+| `POST /api/ops/projections/invoice-stats/replay` `{}` | Dry run (default) using latest projector version (v2). Live projection is untouched. |
+| `… /replay` `{ "dryRun": false, "projectorVersion": 1 }` | Applies pinned version (v1 or v2) atomically if hash chain and storage cross-verification against `calculateInvoiceStats` pass; returns `409 REPLAY_REFUSED` otherwise. |
+| `POST /api/ops/projections/invoice-stats/rollback` | Restores the previous snapshot and projector version in one synchronous step (`409 NOTHING_TO_ROLL_BACK` if none). |
+
+- Supports cooperative cancellation via `signal?: AbortSignal`, refuses overlapping runs with `409 REPLAY_IN_PROGRESS`, overlays lazy expiries from storage, and audits applies and rollbacks as `MAINTAINER_ACTION`.
+- No schema change. Roll back by reverting the commit.

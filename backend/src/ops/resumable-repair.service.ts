@@ -30,7 +30,7 @@ export const REPAIR_PHASE_ORDER: readonly RepairPhase[] = [
   'inconsistent_jobs',
 ] as const;
 
-export type RepairJobStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed';
+export type RepairJobStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 export interface RepairActionLogEntry {
   timestamp: string;
@@ -45,6 +45,10 @@ export interface RepairJobOptions {
   dryRun?: boolean;
   phases?: RepairPhase[];
   maxBatches?: number;
+  /** Cooperative cancellation signal checked before and between repair batches. */
+  signal?: AbortSignal;
+  /** Optional cleanup callback executed in LIFO order on completion, failure, or cancellation. */
+  onCleanup?: () => Promise<void> | void;
 }
 
 export interface RepairCheckpoint {
@@ -64,6 +68,8 @@ export interface RepairCheckpoint {
   startedAt: string;
   updatedAt: string;
   completedAt: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
 }
 
 export interface RepairExecutionReport {
@@ -72,6 +78,8 @@ export interface RepairExecutionReport {
   dryRun: boolean;
   startedAt: string;
   completedAt: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
   durationMs: number;
   currentPhase: RepairPhase;
   cursor: string | null;
@@ -263,10 +271,30 @@ export class RepairJobNotFoundError extends Error {
   }
 }
 
+export class RepairCancelledError extends Error {
+  readonly code = 'REPAIR_CANCELLED';
+  constructor(readonly jobId: string, readonly reason = 'Repair job was cancelled') {
+    super(`Repair job ${jobId} cancelled: ${reason}`);
+    this.name = 'RepairCancelledError';
+  }
+}
+
+export class RepairJobAlreadyCompletedError extends Error {
+  readonly code = 'REPAIR_JOB_ALREADY_COMPLETED';
+  constructor(readonly jobId: string) {
+    super(`Repair job ${jobId} is already completed and cannot be cancelled`);
+    this.name = 'RepairJobAlreadyCompletedError';
+  }
+}
+
 export class ResumableRepairService {
   private db: RepairDatabase;
   private checkpointStore: RepairCheckpointStore;
   private defaultBatchSize: number;
+  private activeExecutions = new Map<
+    string,
+    { controller: AbortController; cleanups: Array<() => Promise<void> | void> }
+  >();
 
   constructor(options: {
     db: RepairDatabase;
@@ -278,7 +306,44 @@ export class ResumableRepairService {
     this.defaultBatchSize = options.defaultBatchSize ?? 100;
   }
 
+  private async executeCleanups(cleanups: Array<() => Promise<void> | void>): Promise<void> {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (!fn) continue;
+      try {
+        await fn();
+      } catch {
+        // Continue executing remaining LIFO cleanups even if one fails.
+      }
+    }
+  }
+
+  /** Register an additional LIFO cleanup callback for an actively running repair job. */
+  public registerCleanup(jobId: string, fn: () => Promise<void> | void): boolean {
+    const active = this.activeExecutions.get(jobId);
+    if (!active) return false;
+    active.cleanups.push(fn);
+    return true;
+  }
+
+  /** Returns the number of currently running repair jobs (useful for verifying cleanup). */
+  public getActiveCount(): number {
+    return this.activeExecutions.size;
+  }
+
   public async startRepairJob(options: RepairJobOptions = {}): Promise<RepairExecutionReport> {
+    const jobId = `repair_${randomUUID()}`;
+    if (options.signal?.aborted) {
+      if (options.onCleanup) await this.executeCleanups([options.onCleanup]);
+      const reason =
+        options.signal.reason instanceof Error
+          ? options.signal.reason.message
+          : typeof options.signal.reason === 'string'
+            ? options.signal.reason
+            : 'Cancelled before start';
+      throw new RepairCancelledError(jobId, reason);
+    }
+
     const phases = options.phases && options.phases.length > 0
       ? options.phases
       : [...REPAIR_PHASE_ORDER];
@@ -286,7 +351,7 @@ export class ResumableRepairService {
     const dryRun = options.dryRun ?? false;
 
     const checkpoint: RepairCheckpoint = {
-      id: `repair_${randomUUID()}`,
+      id: jobId,
       status: 'pending',
       phase: phases[0]!,
       cursor: null,
@@ -302,15 +367,22 @@ export class ResumableRepairService {
       startedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       completedAt: null,
+      cancelledAt: null,
+      cancellationReason: null,
     };
 
     await this.checkpointStore.save(checkpoint);
-    return this.executeJob(checkpoint.id, options.maxBatches);
+    return this.executeJob(checkpoint.id, options.maxBatches, options.signal, options.onCleanup);
   }
 
   public async resumeRepairJob(
     jobId: string,
-    options: { maxBatches?: number; batchSize?: number } = {}
+    options: {
+      maxBatches?: number;
+      batchSize?: number;
+      signal?: AbortSignal;
+      onCleanup?: () => Promise<void> | void;
+    } = {}
   ): Promise<RepairExecutionReport> {
     const checkpoint = await this.checkpointStore.get(jobId);
     if (!checkpoint) {
@@ -321,15 +393,70 @@ export class ResumableRepairService {
       return this.buildReport(checkpoint);
     }
 
+    if (options.signal?.aborted) {
+      if (options.onCleanup) await this.executeCleanups([options.onCleanup]);
+      const reason =
+        options.signal.reason instanceof Error
+          ? options.signal.reason.message
+          : typeof options.signal.reason === 'string'
+            ? options.signal.reason
+            : 'Cancelled before resume';
+      throw new RepairCancelledError(jobId, reason);
+    }
+
     if (options.batchSize && options.batchSize > 0) {
       checkpoint.batchSize = options.batchSize;
     }
 
     checkpoint.status = 'running';
+    checkpoint.cancelledAt = null;
+    checkpoint.cancellationReason = null;
     checkpoint.updatedAt = new Date().toISOString();
     await this.checkpointStore.save(checkpoint);
 
-    return this.executeJob(checkpoint.id, options.maxBatches);
+    return this.executeJob(checkpoint.id, options.maxBatches, options.signal, options.onCleanup);
+  }
+
+  /**
+   * Cooperatively cancels a pending, running, paused, or failed repair job,
+   * executing registered LIFO cleanups and preserving the last committed cursor
+   * so the job can be safely resumed later.
+   */
+  public async cancelRepairJob(
+    jobId: string,
+    reason = 'Cancelled by administrator'
+  ): Promise<RepairExecutionReport> {
+    const checkpoint = await this.checkpointStore.get(jobId);
+    if (!checkpoint) {
+      throw new RepairJobNotFoundError(jobId);
+    }
+    if (checkpoint.status === 'completed') {
+      throw new RepairJobAlreadyCompletedError(jobId);
+    }
+    if (checkpoint.status === 'cancelled') {
+      return this.buildReport(checkpoint);
+    }
+
+    const active = this.activeExecutions.get(jobId);
+    if (active) {
+      if (!active.controller.signal.aborted) {
+        active.controller.abort(new RepairCancelledError(jobId, reason));
+      }
+      await this.executeCleanups(active.cleanups);
+      this.activeExecutions.delete(jobId);
+    }
+
+    const now = new Date().toISOString();
+    const latest = (await this.checkpointStore.get(jobId)) ?? checkpoint;
+    if (latest.status === 'completed') {
+      throw new RepairJobAlreadyCompletedError(jobId);
+    }
+    latest.status = 'cancelled';
+    latest.cancelledAt = now;
+    latest.cancellationReason = reason;
+    latest.updatedAt = now;
+    await this.checkpointStore.save(latest);
+    return this.buildReport(latest);
   }
 
   public async getJob(jobId: string): Promise<RepairExecutionReport | null> {
@@ -342,10 +469,40 @@ export class ResumableRepairService {
     return this.checkpointStore.list(options);
   }
 
-  private async executeJob(jobId: string, maxBatches?: number): Promise<RepairExecutionReport> {
+  private extractAbortReason(signal: AbortSignal, fallback: string): string {
+    if (signal.reason instanceof RepairCancelledError) return signal.reason.reason;
+    if (signal.reason instanceof Error) return signal.reason.message;
+    if (typeof signal.reason === 'string' && signal.reason.trim()) return signal.reason;
+    return fallback;
+  }
+
+  private async executeJob(
+    jobId: string,
+    maxBatches?: number,
+    externalSignal?: AbortSignal,
+    onCleanup?: () => Promise<void> | void
+  ): Promise<RepairExecutionReport> {
     const checkpoint = await this.checkpointStore.get(jobId);
     if (!checkpoint) {
       throw new RepairJobNotFoundError(jobId);
+    }
+
+    const controller = new AbortController();
+    const cleanups: Array<() => Promise<void> | void> = [];
+    if (onCleanup) cleanups.push(onCleanup);
+    this.activeExecutions.set(jobId, { controller, cleanups });
+
+    const onExternalAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(externalSignal?.reason);
+      }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
     }
 
     checkpoint.status = 'running';
@@ -356,6 +513,17 @@ export class ResumableRepairService {
 
     try {
       while (true) {
+        if (controller.signal.aborted) {
+          const reason = this.extractAbortReason(controller.signal, 'Repair job cancelled');
+          const now = new Date().toISOString();
+          checkpoint.status = 'cancelled';
+          checkpoint.cancelledAt = now;
+          checkpoint.cancellationReason = reason;
+          checkpoint.updatedAt = now;
+          await this.checkpointStore.save(checkpoint);
+          throw new RepairCancelledError(jobId, reason);
+        }
+
         const currentPhaseIndex = checkpoint.phases.indexOf(checkpoint.phase);
         if (currentPhaseIndex === -1) {
           // Reached end of configured phases
@@ -408,6 +576,17 @@ export class ResumableRepairService {
           }
         }
 
+        if (controller.signal.aborted) {
+          const reason = this.extractAbortReason(controller.signal, 'Repair job cancelled');
+          const now = new Date().toISOString();
+          checkpoint.status = 'cancelled';
+          checkpoint.cancelledAt = now;
+          checkpoint.cancellationReason = reason;
+          checkpoint.updatedAt = now;
+          await this.checkpointStore.save(checkpoint);
+          throw new RepairCancelledError(jobId, reason);
+        }
+
         if (maxBatches !== undefined && maxBatches > 0 && batchesExecuted >= maxBatches) {
           checkpoint.status = 'paused';
           checkpoint.updatedAt = new Date().toISOString();
@@ -416,6 +595,9 @@ export class ResumableRepairService {
         }
       }
     } catch (err: unknown) {
+      if (err instanceof RepairCancelledError) {
+        throw err;
+      }
       checkpoint.status = 'failed';
       checkpoint.updatedAt = new Date().toISOString();
       checkpoint.errors.push({
@@ -425,6 +607,12 @@ export class ResumableRepairService {
       });
       await this.checkpointStore.save(checkpoint);
       throw err;
+    } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      await this.executeCleanups(cleanups);
+      this.activeExecutions.delete(jobId);
     }
 
     return this.buildReport(checkpoint);
@@ -856,6 +1044,8 @@ export class ResumableRepairService {
       dryRun: checkpoint.dryRun,
       startedAt: checkpoint.startedAt,
       completedAt: checkpoint.completedAt,
+      ...(checkpoint.cancelledAt !== undefined ? { cancelledAt: checkpoint.cancelledAt } : {}),
+      ...(checkpoint.cancellationReason !== undefined ? { cancellationReason: checkpoint.cancellationReason } : {}),
       durationMs: Math.max(0, end - started),
       currentPhase: checkpoint.phase,
       cursor: checkpoint.cursor,

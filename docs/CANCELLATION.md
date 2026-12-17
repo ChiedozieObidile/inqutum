@@ -52,3 +52,10 @@ nothing to clean up.
 - `ApplyOptions.signal` and the `rollbackImport(…, signal)` argument are optional.
 - `POST /api/exports` adds `503` (documented in `API_CONTRACT`).
 - No schema change. Roll back by reverting the commit.
+
+## Long-running Repair Jobs and Bounded Batches (#472)
+
+- **`ResumableRepairService`:** `startRepairJob` and `resumeRepairJob` accept optional `signal?: AbortSignal` and `onCleanup?: () => Promise<void> | void`. Cooperative cancellation is checked before and between batches; on abort or `cancelRepairJob(jobId, reason)` (`POST /api/ops/repair-records/jobs/:id/cancel`), registered cleanups run in LIFO order (continuing even if one throws), active tracking is cleared, and the last committed cursor is persisted with `status: 'cancelled'`, `cancelledAt`, and `cancellationReason`.
+- **Recovery / Retry:** A cancelled repair job can be safely resumed from its persisted cursor via `resumeRepairJob(jobId)` (or `POST /api/ops/repair-records/jobs/:id/resume`), clearing cancellation metadata without repeating already-committed batches. Completed jobs refuse cancellation with `409 REPAIR_JOB_ALREADY_COMPLETED`; cancelling an already-cancelled job is idempotent.
+- **`MemoryBoundedBatchProcessor`:** `BatchConfig` accepts optional `signal?: AbortSignal` and `onCleanup`, and `cancel(batchId, reason?)` cooperatively aborts active batches, runs LIFO cleanups, marks the batch checkpoint `cancelled`, and releases `activeProcessing` so subsequent retries succeed. Role authorization (`OWNER`, `ADMIN`, `OPERATOR`) is enforced before any work or cleanup registration.
+- **Authorization & Rollback:** `POST /api/ops/repair-records/jobs/:id/cancel` is gated behind `requireAdmin` (`Authorization: Bearer $JOBS_ADMIN_TOKEN`) and audited as `MAINTAINER_ACTION`. All new options and fields are additive; roll back by reverting the commit.
