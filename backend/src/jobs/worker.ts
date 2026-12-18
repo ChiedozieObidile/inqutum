@@ -23,6 +23,7 @@ import {
   type WorkerConcurrencyMetrics,
   type WorkerControlActor,
 } from './bounded-concurrency';
+import { CancellationScope, type CleanupReport } from '../ops/cancellation-cleanup';
 
 export interface JobContext {
   job: Job;
@@ -92,6 +93,8 @@ export interface JobWorkerOptions {
   backpressure?: BackpressureController;
   /** Optional pre-built concurrency governor (#459). */
   governor?: WorkerConcurrencyGovernor;
+  /** Per-cleanup hook timeout in ms (default 5000, #588). */
+  cleanupTimeoutMs?: number;
 }
 
 export class JobWorker {
@@ -100,15 +103,13 @@ export class JobWorker {
   private readonly workerId: string;
   private readonly leaseMs: number;
   private readonly pollIntervalMs: number;
+  private readonly cleanupTimeoutMs: number;
   private readonly now: () => Date;
   private readonly log: (message: string, meta?: Record<string, unknown>) => void;
   private readonly gate: (type: string) => boolean;
   private readonly backpressure?: BackpressureController;
   private readonly governor: WorkerConcurrencyGovernor;
-  private readonly activeExecutions = new Map<
-    string,
-    { controller: AbortController; cleanups: Array<() => Promise<void> | void> }
-  >();
+  private readonly activeExecutions = new Map<string, CancellationScope>();
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
 
@@ -117,6 +118,7 @@ export class JobWorker {
     this.workerId = options.workerId ?? `worker-${uuidv4()}`;
     this.leaseMs = options.leaseMs ?? 60_000;
     this.pollIntervalMs = options.pollIntervalMs ?? 1_000;
+    this.cleanupTimeoutMs = options.cleanupTimeoutMs ?? 5_000;
     this.now = options.now ?? (() => new Date());
     this.log = options.log ?? ((message, meta) => console.log(`[jobs] ${message}`, meta ?? ''));
     this.gate = options.gate ?? (() => true);
@@ -155,34 +157,27 @@ export class JobWorker {
     return this;
   }
 
-  private async executeCleanups(cleanups: Array<() => Promise<void> | void>, jobId: string): Promise<void> {
-    // Run cleanup functions in LIFO order
-    while (cleanups.length > 0) {
-      const cleanup = cleanups.pop();
-      if (cleanup) {
-        try {
-          await cleanup();
-        } catch (cleanupErr) {
-          this.log('job cleanup failed', {
-            jobId,
-            error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
-          });
-        }
-      }
+  private logCleanupErrors(report: CleanupReport): void {
+    for (const err of report.errors) {
+      this.log('job cleanup failed', {
+        jobId: report.operationId,
+        hook: err.name,
+        timedOut: err.timedOut,
+        error: err.error,
+      });
     }
   }
 
   /**
    * Request cooperative cancellation of a running or queued job.
-   * If running locally, signals AbortController and executes registered cleanups.
+   * If running locally, signals the CancellationScope and drains registered
+   * LIFO cleanups at most once with timeout isolation (#588).
    */
   async cancelRunningJob(id: string, reason = 'Cancelled by administrator'): Promise<Job | null> {
-    const active = this.activeExecutions.get(id);
-    if (active) {
-      if (!active.controller.signal.aborted) {
-        active.controller.abort(new JobCancelledError(reason));
-      }
-      await this.executeCleanups(active.cleanups, id);
+    const scope = this.activeExecutions.get(id);
+    if (scope) {
+      const report = await scope.cancel(reason);
+      this.logCleanupErrors(report);
       this.activeExecutions.delete(id);
     }
     return this.store.cancel(id, reason, this.now());
@@ -196,9 +191,13 @@ export class JobWorker {
 
   private async executeClaimedJob(claimed: Job, releaseSlot: () => void): Promise<Job> {
     const handler = this.handlers.get(claimed.type)!;
-    const controller = new AbortController();
-    const cleanups: Array<() => Promise<void> | void> = [];
-    this.activeExecutions.set(claimed.id, { controller, cleanups });
+    const scope = new CancellationScope({
+      operationId: claimed.id,
+      kind: `job:${claimed.type}`,
+      cleanupTimeoutMs: this.cleanupTimeoutMs,
+      now: this.now,
+    });
+    this.activeExecutions.set(claimed.id, scope);
 
     const jobCorrelationId = claimed.correlationId ?? generateCorrelationId('job');
     return runWithCorrelationContext(
@@ -214,16 +213,14 @@ export class JobWorker {
             job: claimed,
             attempt: claimed.attempts,
             idempotencyKey: claimed.idempotencyKey ?? claimed.id,
-            signal: controller.signal,
-            onCleanup: (cleanupFn) => cleanups.push(cleanupFn),
+            signal: scope.signal,
+            onCleanup: (cleanupFn) => scope.onCleanup(cleanupFn),
           });
 
-          if (controller.signal.aborted) {
-            await this.executeCleanups(cleanups, claimed.id);
-            const reason =
-              controller.signal.reason instanceof Error
-                ? controller.signal.reason.message
-                : 'Job cancelled during execution';
+          if (scope.isCancelled) {
+            const report = await scope.dispose();
+            this.logCleanupErrors(report);
+            const reason = scope.reason ?? 'Job cancelled during execution';
             const cancelled = await this.store.cancel(claimed.id, reason, this.now());
             this.log('job cancelled cooperatively during execution', {
               jobId: claimed.id,
@@ -232,7 +229,8 @@ export class JobWorker {
             return cancelled ?? claimed;
           }
 
-          await this.executeCleanups(cleanups, claimed.id);
+          const report = await scope.dispose();
+          this.logCleanupErrors(report);
           const done = await this.store.markSucceeded(claimed.id, this.workerId, result, this.now());
           if (!done) {
             this.log('lease lost or job cancelled before completion; result discarded', {
@@ -242,9 +240,10 @@ export class JobWorker {
           }
           return done ?? claimed;
         } catch (err) {
-          await this.executeCleanups(cleanups, claimed.id);
-          if (err instanceof JobCancelledError || controller.signal.aborted) {
-            const reason = err instanceof Error ? err.message : 'Job cancelled during execution';
+          const report = await scope.dispose();
+          this.logCleanupErrors(report);
+          if (err instanceof JobCancelledError || scope.isCancelled) {
+            const reason = scope.reason ?? (err instanceof Error ? err.message : 'Job cancelled during execution');
             const cancelled = await this.store.cancel(claimed.id, reason, this.now());
             this.log('job cancelled during execution', {
               jobId: claimed.id,
@@ -365,13 +364,30 @@ export class JobWorker {
   stop(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    for (const [id, active] of this.activeExecutions.entries()) {
-      if (!active.controller.signal.aborted) {
-        active.controller.abort(new JobCancelledError('Worker stopped'));
-      }
-      void this.executeCleanups(active.cleanups, id);
+    for (const [id, scope] of this.activeExecutions.entries()) {
+      void scope.cancel('Worker stopped').then((report) => this.logCleanupErrors(report));
+      this.activeExecutions.delete(id);
     }
+  }
+
+  /**
+   * Stops polling, cooperatively cancels every in-flight job, and awaits
+   * deterministic LIFO cleanup completion before returning (#588).
+   */
+  async stopGracefully(reason = 'Worker stopped gracefully'): Promise<CleanupReport[]> {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    const active = [...this.activeExecutions.entries()];
     this.activeExecutions.clear();
+    const reports = await Promise.all(
+      active.map(async ([id, scope]) => {
+        const report = await scope.cancel(reason);
+        this.logCleanupErrors(report);
+        await this.store.cancel(id, reason, this.now());
+        return report;
+      })
+    );
+    return reports;
   }
 
   private async handleFailure(job: Job, err: unknown): Promise<Job> {
