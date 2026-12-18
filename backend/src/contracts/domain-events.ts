@@ -193,6 +193,21 @@ export const DOMAIN_EVENT_CONTRACTS: readonly DomainEventContract[] = [
     ],
   },
   {
+    name: 'INVOICE_UPDATED',
+    channel: 'audit',
+    version: 1,
+    status: 'active',
+    description: 'A seller edited a PENDING invoice through deterministic conflict resolution.',
+    requiredFields: [...AUDIT_ENVELOPE, ...INVOICE_SNAPSHOT],
+    optionalFields: [
+      { path: 'beforeState.status', type: 'invoice-status' },
+      { path: 'metadata.strategy', type: 'string' },
+      { path: 'metadata.resolvedFields', type: 'array' },
+    ],
+    producers: [handlerAudit("action: 'INVOICE_UPDATED'")],
+    consumers: [replayConsumer, auditQuery],
+  },
+  {
     name: 'INVOICE_CANCELLED',
     channel: 'audit',
     version: 1,

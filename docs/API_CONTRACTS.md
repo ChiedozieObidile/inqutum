@@ -155,6 +155,7 @@ cursor. These semantics are pinned by
 | `GET` | `/api/invoices/:id/payment-info` | none | 200, 404, 500 | Payment details needed to settle an invoice (asset, memo, destination). |
 | `GET` | `/api/invoices/:id/email-preview` | none | 200, 404, 500 | Rendered invoice email, as HTML and text, without sending. |
 | `POST` | `/api/invoices/:id/cancel` | none | 200, 400, 404, 409 | Cancel a PENDING invoice. 409 once it is settled. |
+| `PUT` | `/api/invoices/:id` | none | 200, 400, 403, 404, 409 | Concurrent-edit safe update through a deterministic three-way merge. Sends `changes`, optional `base`/`baseVersion`, `sellerPublicKey`; 409 with unresolved fields when a STRICT merge cannot resolve collisions. |
 | `POST` | `/api/invoices/:id/verify` | none | 200, 400, 404, 500 | Verify a submitted payment and settle the invoice. |
 | `POST` | `/api/invoices/:id/simulate-payment` | none | 200, 404, 500 | Mark an invoice paid without contacting the network (sandbox only). |
 | `POST` | `/api/invoices/:id/send-email` | none | 200, 400, 404, 409, 422, 500 | Email an invoice to its customer. |
@@ -222,6 +223,7 @@ cursor. These semantics are pinned by
 | `POST` | `/api/ops/capabilities` | `admin` | 201, 400, 401, 403 | Issue an expiring, single-use capability token for one sensitive action on one target. |
 | `GET` | `/api/ops/config` | `admin` | 200, 401, 403 | Effective runtime configuration, its version and the source of each value. |
 | `PUT` | `/api/ops/config/feature-flags/:flag` | `admin` + capability | 200, 400, 401, 403, 404, 409, 503 | Set or clear a feature-flag override. Writes audit evidence first. |
+| `POST` | `/api/ops/audit-receipts/verify` | `admin` | 200, 400, 401, 403, 404, 503 | Verify a signed audit receipt for an administrative change, optionally against its stored audit event by id. |
 | `GET` | `/api/ops/ledger` | `admin` | 200, 401, 403 | Tamper-evident ledger status: head, anchor, compromised flag and deferred events. See [EVENT_LEDGER.md](EVENT_LEDGER.md). |
 | `GET` | `/api/ops/ledger/verify` | `admin` | 200, 401, 403, 409 | Verify the ledger hash chain. 409 marks it compromised and refuses appends. |
 | `GET` | `/api/ops/ledger/export` | `admin` | 200, 400, 401, 403 | Export ledger entries (`json` or `ndjson`) with anchor and head for offline verification. Raw document. |

@@ -23,7 +23,73 @@
  *     - Monotonic Terminal States: terminal lifecycle states (PAID, CANCELLED, EXPIRED) are strictly immutable.
  */
 
+import crypto from 'crypto';
+
 export const STROOPS_PER_XLM = 10_000_000;
+export const MAX_STELLAR_STROOPS = 9_223_372_036_854_775_807n;
+
+/**
+ * Strictly parses a decimal XLM/asset amount string (or integer stroop bigint)
+ * into integral stroops (1 unit = 10_000_000 stroops) without float rounding drift.
+ * Rejects sub-stroop (>7 decimals), negative/zero/non-numeric, and int64 overflow.
+ */
+export function parseExactStroops(amount: string | bigint): bigint {
+  if (typeof amount === 'bigint') {
+    if (amount <= 0n) {
+      throw new InvariantViolationError({
+        code: 'INVALID_TRANSFER_AMOUNT',
+        message: 'Amount in stroops must be strictly positive.',
+        domain: 'BALANCE',
+      });
+    }
+    if (amount > MAX_STELLAR_STROOPS) {
+      throw new InvariantViolationError({
+        code: 'STROOP_OVERFLOW_REJECTED',
+        message: `Amount exceeds Stellar signed 64-bit stroop maximum (${MAX_STELLAR_STROOPS}).`,
+        domain: 'BALANCE',
+      });
+    }
+    return amount;
+  }
+
+  const trimmed = typeof amount === 'string' ? amount.trim() : '';
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(trimmed);
+  if (!match) {
+    throw new InvariantViolationError({
+      code: 'INVALID_TRANSFER_AMOUNT',
+      message: `Invalid decimal amount '${String(amount)}'.`,
+      domain: 'BALANCE',
+    });
+  }
+
+  const whole = match[1];
+  const frac = match[2] ?? '';
+  if (frac.length > 7) {
+    throw new InvariantViolationError({
+      code: 'SUB_STROOP_PRECISION_REJECTED',
+      message: `Amount '${trimmed}' exceeds 7 decimal places (sub-stroop precision rejected).`,
+      domain: 'BALANCE',
+      details: { decimals: frac.length },
+    });
+  }
+
+  const stroops = BigInt(whole) * BigInt(STROOPS_PER_XLM) + BigInt(frac.padEnd(7, '0'));
+  if (stroops <= 0n) {
+    throw new InvariantViolationError({
+      code: 'INVALID_TRANSFER_AMOUNT',
+      message: 'Amount must be strictly greater than zero.',
+      domain: 'BALANCE',
+    });
+  }
+  if (stroops > MAX_STELLAR_STROOPS) {
+    throw new InvariantViolationError({
+      code: 'STROOP_OVERFLOW_REJECTED',
+      message: `Amount exceeds Stellar signed 64-bit stroop maximum (${MAX_STELLAR_STROOPS}).`,
+      domain: 'BALANCE',
+    });
+  }
+  return stroops;
+}
 
 export type EntityLifecycleStatus = 'DRAFT' | 'PENDING' | 'PAID' | 'EXPIRED' | 'CANCELLED';
 
@@ -148,11 +214,19 @@ export class InvariantValidator {
       });
     }
 
-    // 3. Prevent self-transfer loop corruptions
+    // 3. Prevent self-transfer loop corruptions and int64 destination overflow
     if (input.sourceAccountId === input.destinationAccountId) {
       throw new InvariantViolationError({
         code: 'SELF_TRANSFER_DISALLOWED',
         message: 'Source and destination accounts must be distinct.',
+        domain: 'BALANCE',
+      });
+    }
+
+    if (input.destinationBalanceStroops + input.transferAmountStroops > MAX_STELLAR_STROOPS) {
+      throw new InvariantViolationError({
+        code: 'STROOP_OVERFLOW_REJECTED',
+        message: 'Destination balance would exceed signed 64-bit stroop maximum.',
         domain: 'BALANCE',
       });
     }
@@ -337,8 +411,9 @@ export class InvariantValidator {
       });
     }
 
-    // If settling to PAID, verify balance settlement completeness
-    if (input.targetStatus === 'PAID') {
+    // A settlement into PAID must be fully paid. Re-applying PAID to an invoice
+    // that is already PAID settles nothing, so there is no balance to check.
+    if (input.targetStatus === 'PAID' && input.currentStatus !== 'PAID') {
       const required = input.requiredAmountStroops ?? 0n;
       const settled = input.settledAmountStroops ?? 0n;
       if (settled < required || required <= 0n) {
@@ -350,4 +425,390 @@ export class InvariantValidator {
       }
     }
   }
+}
+
+export interface LedgerTransferInput {
+  idempotencyKey?: string;
+  actorId: string;
+  actorRole: UserRoleTier;
+  sourceAccountId: string;
+  destinationAccountId: string;
+  transferAmountStroops: bigint;
+  feeStroops?: bigint;
+  /** Test/fault-injection hook invoked after mutation before commit to verify atomic rollback. */
+  afterMutateHook?: () => void;
+}
+
+export interface LedgerTransferOutcome extends BalanceTransitionResult {
+  replayed: boolean;
+  totalSupplyStroops: bigint;
+}
+
+export interface AuditInvoiceRecord {
+  id: string;
+  status: EntityLifecycleStatus;
+  amount: string;
+  sellerPublicKey: string;
+  paymentTxHash?: string;
+  paidAt?: string;
+}
+
+export interface AuditPendingTransfer {
+  resourceId: string;
+  transferId: string;
+  status: 'PENDING_ACCEPTANCE' | 'ACCEPTED' | 'CANCELLED' | 'REJECTED' | 'EXPIRED';
+}
+
+export interface BalanceOwnershipAuditReport {
+  ok: boolean;
+  attempts: number;
+  checkedInvoices: number;
+  violations: Array<{ code: string; domain: 'BALANCE' | 'OWNERSHIP'; message: string; entityId?: string }>;
+}
+
+/**
+ * Stateful balance & ownership invariant ledger with atomic rollback,
+ * idempotent retry deduplication, and role authorization (#518).
+ */
+export class BalanceOwnershipInvariantLedger {
+  private readonly balances = new Map<string, bigint>();
+  private readonly owners = new Map<string, string>();
+  private readonly pendingTransfers = new Map<
+    string,
+    { currentOwnerId: string; targetOwnerId: string; expiresAt: Date }
+  >();
+  private readonly idempotencyStore = new Map<
+    string,
+    { fingerprint: string; outcome: LedgerTransferOutcome }
+  >();
+  private feePoolStroops = 0n;
+  private totalSupplyStroops = 0n;
+
+  constructor(private readonly minimumReserveStroops: bigint = 0n) {}
+
+  seedAccount(accountId: string, initialBalanceStroops: bigint): void {
+    if (!accountId) {
+      throw new InvariantViolationError({
+        code: 'MISSING_ACCOUNT_ID',
+        message: 'Account ID is required.',
+        domain: 'BALANCE',
+      });
+    }
+    if (initialBalanceStroops < this.minimumReserveStroops) {
+      throw new InvariantViolationError({
+        code: 'INSUFFICIENT_FUNDS_OR_RESERVE_BREACH',
+        message: 'Initial balance cannot be below minimum reserve.',
+        domain: 'BALANCE',
+      });
+    }
+    const prev = this.balances.get(accountId) ?? 0n;
+    this.balances.set(accountId, initialBalanceStroops);
+    this.totalSupplyStroops = this.totalSupplyStroops - prev + initialBalanceStroops;
+  }
+
+  getBalance(accountId: string): bigint {
+    return this.balances.get(accountId) ?? 0n;
+  }
+
+  getTotalSupply(): bigint {
+    return this.totalSupplyStroops;
+  }
+
+  getFeePool(): bigint {
+    return this.feePoolStroops;
+  }
+
+  registerOwner(entityId: string, ownerId: string): void {
+    if (!entityId || !ownerId) {
+      throw new InvariantViolationError({
+        code: 'MISSING_OWNERSHIP_PARTIES',
+        message: 'Entity ID and owner ID are required.',
+        domain: 'OWNERSHIP',
+      });
+    }
+    this.owners.set(entityId, ownerId);
+  }
+
+  getOwner(entityId: string): string | undefined {
+    return this.owners.get(entityId);
+  }
+
+  private assertGlobalConservation(): void {
+    let sum = this.feePoolStroops;
+    for (const bal of this.balances.values()) {
+      if (bal < this.minimumReserveStroops) {
+        throw new InvariantViolationError({
+          code: 'INSUFFICIENT_FUNDS_OR_RESERVE_BREACH',
+          message: 'Post-state account balance violated minimum reserve.',
+          domain: 'BALANCE',
+        });
+      }
+      sum += bal;
+    }
+    if (sum !== this.totalSupplyStroops) {
+      throw new InvariantViolationError({
+        code: 'CONSERVATION_OF_VALUE_VIOLATED',
+        message: `Conservation invariant failed: expected ${this.totalSupplyStroops}, got ${sum}.`,
+        domain: 'BALANCE',
+      });
+    }
+  }
+
+  executeTransfer(input: LedgerTransferInput): LedgerTransferOutcome {
+    const isAuthorized =
+      input.actorId === input.sourceAccountId ||
+      input.actorRole === 'SUPER_ADMIN' ||
+      input.actorRole === 'OWNER';
+    if (!isAuthorized) {
+      throw new InvariantViolationError({
+        code: 'UNAUTHORIZED_BALANCE_ACTOR',
+        message: `Actor '${input.actorId}' (${input.actorRole}) cannot debit '${input.sourceAccountId}'.`,
+        domain: 'BALANCE',
+        httpStatus: 403,
+      });
+    }
+
+    const fee = input.feeStroops ?? 0n;
+    const fingerprint = crypto
+      .createHash('sha256')
+      .update(`${input.sourceAccountId}|${input.destinationAccountId}|${input.transferAmountStroops}|${fee}`)
+      .digest('hex');
+
+    if (input.idempotencyKey) {
+      const existing = this.idempotencyStore.get(input.idempotencyKey);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          throw new InvariantViolationError({
+            code: 'INVARIANT_IDEMPOTENCY_CONFLICT',
+            message: `Idempotency key '${input.idempotencyKey}' reused with different transfer payload.`,
+            domain: 'BALANCE',
+            httpStatus: 409,
+          });
+        }
+        return { ...existing.outcome, replayed: true };
+      }
+    }
+
+    const snapshotBalances = new Map(this.balances);
+    const snapshotFeePool = this.feePoolStroops;
+
+    try {
+      const srcBal = this.balances.get(input.sourceAccountId) ?? 0n;
+      const dstBal = this.balances.get(input.destinationAccountId) ?? 0n;
+      const result = InvariantValidator.validateBalanceTransition({
+        sourceAccountId: input.sourceAccountId,
+        destinationAccountId: input.destinationAccountId,
+        sourceBalanceStroops: srcBal,
+        destinationBalanceStroops: dstBal,
+        transferAmountStroops: input.transferAmountStroops,
+        feeStroops: fee,
+        minimumReserveStroops: this.minimumReserveStroops,
+      });
+
+      this.balances.set(input.sourceAccountId, result.newSourceBalanceStroops);
+      this.balances.set(input.destinationAccountId, result.newDestinationBalanceStroops);
+      this.feePoolStroops += result.feeCollectedStroops;
+
+      input.afterMutateHook?.();
+      this.assertGlobalConservation();
+
+      const outcome: LedgerTransferOutcome = {
+        ...result,
+        replayed: false,
+        totalSupplyStroops: this.totalSupplyStroops,
+      };
+      if (input.idempotencyKey) {
+        this.idempotencyStore.set(input.idempotencyKey, { fingerprint, outcome });
+      }
+      return outcome;
+    } catch (error) {
+      // Atomic rollback on any post-transition invariant violation
+      this.balances.clear();
+      for (const [k, v] of snapshotBalances) {
+        this.balances.set(k, v);
+      }
+      this.feePoolStroops = snapshotFeePool;
+      throw error;
+    }
+  }
+
+  initiateOwnershipHandoff(params: {
+    entityId: string;
+    targetOwnerId: string;
+    actorId: string;
+    actorRole: UserRoleTier;
+    ttlMs?: number;
+    now?: Date;
+  }): void {
+    const currentOwnerId = this.owners.get(params.entityId);
+    if (!currentOwnerId) {
+      throw new InvariantViolationError({
+        code: 'ORPHANED_ENTITY_OWNER',
+        message: `Entity '${params.entityId}' has no registered primary owner.`,
+        domain: 'OWNERSHIP',
+      });
+    }
+    const existingPending = this.pendingTransfers.get(params.entityId);
+    const now = params.now ?? new Date();
+    if (existingPending && existingPending.expiresAt.getTime() > now.getTime()) {
+      throw new InvariantViolationError({
+        code: 'DUPLICATE_PENDING_OWNERSHIP_TRANSFER',
+        message: `Entity '${params.entityId}' already has an active pending transfer.`,
+        domain: 'OWNERSHIP',
+        httpStatus: 409,
+      });
+    }
+
+    InvariantValidator.validateOwnershipTransition({
+      entityId: params.entityId,
+      currentOwnerId,
+      targetOwnerId: params.targetOwnerId,
+      actorId: params.actorId,
+      actorRole: params.actorRole,
+      action: 'INITIATE',
+      now,
+    });
+
+    this.pendingTransfers.set(params.entityId, {
+      currentOwnerId,
+      targetOwnerId: params.targetOwnerId,
+      expiresAt: new Date(now.getTime() + (params.ttlMs ?? 3_600_000)),
+    });
+  }
+
+  acceptOwnershipHandoff(params: {
+    entityId: string;
+    actorId: string;
+    actorRole: UserRoleTier;
+    now?: Date;
+  }): string {
+    const pending = this.pendingTransfers.get(params.entityId);
+    const currentOwnerId = this.owners.get(params.entityId) ?? '';
+    const now = params.now ?? new Date();
+    if (!pending) {
+      throw new InvariantViolationError({
+        code: 'INVALID_TRANSFER_STATE',
+        message: `No pending ownership transfer exists for '${params.entityId}'.`,
+        domain: 'OWNERSHIP',
+      });
+    }
+
+    InvariantValidator.validateOwnershipTransition({
+      entityId: params.entityId,
+      currentOwnerId,
+      targetOwnerId: pending.targetOwnerId,
+      actorId: params.actorId,
+      actorRole: params.actorRole,
+      action: 'ACCEPT',
+      transferStatus: 'PENDING_ACCEPTANCE',
+      expiresAt: pending.expiresAt,
+      now,
+    });
+
+    this.owners.set(params.entityId, pending.targetOwnerId);
+    this.pendingTransfers.delete(params.entityId);
+    return pending.targetOwnerId;
+  }
+}
+
+/**
+ * Audits persisted invoice balances and ownership records with bounded transient
+ * read retry (#518).
+ */
+export async function auditStorageBalanceAndOwnership(
+  fetchSnapshot: () => Promise<{
+    invoices: AuditInvoiceRecord[];
+    pendingTransfers?: AuditPendingTransfer[];
+  }>,
+  options: { actorRole: UserRoleTier; maxRetries?: number }
+): Promise<BalanceOwnershipAuditReport> {
+  if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(options.actorRole)) {
+    throw new InvariantViolationError({
+      code: 'UNAUTHORIZED_INVARIANT_AUDIT',
+      message: `Role '${options.actorRole}' is not authorized to run invariant audits.`,
+      domain: 'OWNERSHIP',
+      httpStatus: 403,
+    });
+  }
+
+  const maxRetries = Math.max(0, options.maxRetries ?? 2);
+  let snapshot: { invoices: AuditInvoiceRecord[]; pendingTransfers?: AuditPendingTransfer[] } | undefined;
+  let attempts = 0;
+  while (attempts <= maxRetries) {
+    attempts++;
+    try {
+      snapshot = await fetchSnapshot();
+      break;
+    } catch (err) {
+      if (attempts > maxRetries) throw err;
+    }
+  }
+
+  const invoices = snapshot?.invoices ?? [];
+  const pendingTransfers = snapshot?.pendingTransfers ?? [];
+  const violations: BalanceOwnershipAuditReport['violations'] = [];
+  const seenTxHashes = new Set<string>();
+
+  for (const inv of invoices) {
+    if (!inv.sellerPublicKey || inv.sellerPublicKey.trim().length === 0) {
+      violations.push({
+        code: 'MISSING_OWNERSHIP_PARTIES',
+        domain: 'OWNERSHIP',
+        entityId: inv.id,
+        message: `Invoice '${inv.id}' is missing a valid sellerPublicKey owner.`,
+      });
+    }
+
+    try {
+      parseExactStroops(inv.amount);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const code = err instanceof InvariantViolationError ? err.code : 'INVALID_TRANSFER_AMOUNT';
+      violations.push({ code, domain: 'BALANCE', entityId: inv.id, message: msg });
+    }
+
+    if (inv.status === 'PAID') {
+      if (!inv.paymentTxHash || !inv.paidAt) {
+        violations.push({
+          code: 'INCOMPLETE_SETTLEMENT_RECORD',
+          domain: 'BALANCE',
+          entityId: inv.id,
+          message: `PAID invoice '${inv.id}' is missing paymentTxHash or paidAt.`,
+        });
+      } else if (seenTxHashes.has(inv.paymentTxHash)) {
+        violations.push({
+          code: 'DUPLICATE_SETTLEMENT_TX_HASH',
+          domain: 'BALANCE',
+          entityId: inv.id,
+          message: `Duplicate settlement txHash '${inv.paymentTxHash}' on invoice '${inv.id}'.`,
+        });
+      } else {
+        seenTxHashes.add(inv.paymentTxHash);
+      }
+    }
+  }
+
+  const pendingPerResource = new Map<string, number>();
+  for (const tr of pendingTransfers) {
+    if (tr.status === 'PENDING_ACCEPTANCE') {
+      pendingPerResource.set(tr.resourceId, (pendingPerResource.get(tr.resourceId) ?? 0) + 1);
+    }
+  }
+  for (const [resourceId, count] of pendingPerResource) {
+    if (count > 1) {
+      violations.push({
+        code: 'DUPLICATE_PENDING_OWNERSHIP_TRANSFER',
+        domain: 'OWNERSHIP',
+        entityId: resourceId,
+        message: `Resource '${resourceId}' has ${count} concurrent PENDING_ACCEPTANCE transfers.`,
+      });
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    attempts,
+    checkedInvoices: invoices.length,
+    violations,
+  };
 }

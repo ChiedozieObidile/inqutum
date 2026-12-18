@@ -18,6 +18,7 @@ export interface InvoiceRouterOptions extends InvoiceHandlerOptions {
  *   GET    /invoices/:id
  *   GET    /invoices/:id/payment-info
  *   POST   /invoices/:id/cancel
+   PUT    /invoices/:id            concurrent-edit safe update (#522)
  *   POST   /invoices/:id/verify
  *   POST   /invoices/:id/simulate-payment
  * If a route is added here, wire it into the same shared handlers so parity
@@ -35,6 +36,8 @@ export function createInvoiceRouter(options: InvoiceRouterOptions): Router {
   router.get('/invoices/:id', handlers.getInvoice);
   router.get('/invoices/:id/payment-info', handlers.getPaymentInfo);
   router.post('/invoices/:id/cancel', status.requireCapability('invoice_cancellation'), handlers.cancelInvoice);
+  // Deterministic three-way merge for concurrent client edits (#522).
+  router.put('/invoices/:id', status.requireCapability('invoice_creation'), handlers.updateInvoice);
   router.post('/invoices/:id/verify', status.requireCapability('payment_verification'), handlers.verifyPayment);
   router.post('/invoices/:id/simulate-payment', status.requireCapability('payment_verification'), handlers.simulatePayment);
   router.get('/invoices/:id/email-preview', handlers.getEmailPreview);

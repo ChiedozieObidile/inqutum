@@ -18,6 +18,7 @@ import { publicStatusHandler, publicStatusService } from './ops/public-status';
 import { securityHeaders } from './security/content-safety';
 import { correlationMiddleware } from './observability/telemetry';
 import { buildUserSafeErrorResponse, classifyError } from './errors/error-taxonomy';
+import { sendProblemDetails } from './errors/problem-details';
 
 import { validateEnvironment } from './config/env-validator';
 import { VERIFICATION_CONTRACT_VERSION } from './services/payment-verification';
@@ -102,12 +103,15 @@ app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
   const status = (err as any).code === 'CORS_ORIGIN_DENIED' ? 403 : classified.httpStatus || 500;
   const payload = buildUserSafeErrorResponse(err, req.correlationId);
 
-  res.status(status).json(payload);
+  sendProblemDetails(res, status, {
+    ...payload,
+    code: (err as any).code === 'CORS_ORIGIN_DENIED' ? 'CORS_ORIGIN_DENIED' : payload.code,
+  });
 });
 
 // 404 handler
 app.use((req: Request, res: Response) => {
-  res.status(404).json({
+  sendProblemDetails(res, 404, {
     success: false,
     code: 'NOT_FOUND',
     error: 'Endpoint not found',
