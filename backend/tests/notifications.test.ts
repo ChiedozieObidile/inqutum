@@ -6,6 +6,7 @@ import {
   RECOVERABLE_REJECTIONS,
   type Notification,
 } from '../src/notifications/notification-service.ts';
+import { MemoryDeliveryReceiptStore, verifyReceiptAuthenticity } from '../src/notifications/delivery-receipt.ts';
 import type { StoredInvoice } from '../src/storage/invoice-storage.ts';
 
 const SELLER_A = 'G' + 'A'.repeat(55);
@@ -131,5 +132,64 @@ describe('Notification service contract', () => {
     assert.throws(() => store.insert({ ...valid, id: 'n-2', dedupKey: '' }), /dedupKey/);
     assert.throws(() => store.insert({ ...valid, id: 'n-3', type: 'bad.type' as Notification['type'] }), /unsupported notification type/);
     assert.throws(() => store.insert({ ...valid, id: 'n-4', createdAt: 'not-a-date' }), /createdAt/);
+  });
+
+  it('records authentic receipts for an event and its replay, scoped to the recipient', () => {
+    const receipts = new MemoryDeliveryReceiptStore();
+    service = new NotificationService(new MemoryNotificationStore(), () => clock, undefined, receipts);
+
+    const first = service.syncInvoiceNotificationsWithReceipt(invoice({ status: 'PAID' }));
+    const replay = service.syncInvoiceNotificationsWithReceipt(invoice({ status: 'PAID' }));
+
+    assert.equal(first.created, true);
+    assert.equal(first.receipt?.status, 'delivered');
+    assert.equal(replay.created, false);
+    assert.equal(replay.receipt?.status, 'duplicate_suppressed');
+    assert.equal(replay.receipt?.notificationId, first.notification?.id);
+    const replayAgain = service.syncInvoiceNotificationsWithReceipt(invoice({ status: 'PAID' }));
+    assert.equal(replayAgain.receipt?.attempt, 3);
+    assert.equal(verifyReceiptAuthenticity(first.receipt!), true);
+    assert.equal(service.getReceipt(first.receipt!.receiptId, SELLER_B), undefined);
+  });
+
+  it('advances receipt attempts after failure and rejects acknowledgment of failed delivery', () => {
+    const receipts = new MemoryDeliveryReceiptStore();
+    const failed = receipts.recordReceipt({
+      notificationId: 'n-1',
+      recipient: SELLER_A,
+      dedupKey: 'invoice:one',
+      status: 'failed',
+      now: clock,
+    }).receipt;
+    const retried = receipts.recordReceipt({
+      notificationId: 'n-1',
+      recipient: SELLER_A,
+      dedupKey: 'invoice:one',
+      status: 'delivered',
+      now: new Date(clock.getTime() + 1000),
+    }).receipt;
+
+    assert.equal(failed.attempt, 1);
+    assert.equal(retried.attempt, 2);
+    assert.equal(verifyReceiptAuthenticity(retried), true);
+    assert.equal(receipts.acknowledgeReceipt(SELLER_A, failed.receiptId, clock), null);
+    assert.ok(receipts.acknowledgeReceipt(SELLER_A, retried.receiptId, clock));
+    assert.equal(receipts.acknowledgeReceipt(SELLER_A, retried.receiptId, new Date(clock.getTime() + 5000))?.acknowledgedAt, clock.toISOString());
+  });
+
+  it('does not collide when receipt recipient and dedup-key boundaries contain separators', () => {
+    const receipts = new MemoryDeliveryReceiptStore();
+    const first = receipts.recordReceipt({
+      notificationId: 'n-1',
+      recipient: 'wallet:one',
+      dedupKey: 'event',
+    });
+    const second = receipts.recordReceipt({
+      notificationId: 'n-2',
+      recipient: 'wallet',
+      dedupKey: 'one:event',
+    });
+    assert.equal(first.isDuplicate, false);
+    assert.equal(second.isDuplicate, false);
   });
 });

@@ -112,11 +112,12 @@ export interface DeliveryReceiptStore {
 
 export class MemoryDeliveryReceiptStore implements DeliveryReceiptStore {
   private readonly byId = new Map<string, DeliveryReceipt>();
-  private readonly byDedup = new Map<string, string>(); // key: `${recipient}:${dedupKey}` -> receiptId
+  private readonly byDedup = new Map<string, string>();
+  private readonly attemptsByDedup = new Map<string, number>();
   private readonly byRecipient = new Map<string, string[]>(); // key: recipient -> receiptId[]
 
   private dedupIndexKey(recipient: string, dedupKey: string): string {
-    return `${recipient}:${dedupKey}`;
+    return JSON.stringify([recipient, dedupKey]);
   }
 
   recordReceipt(input: CreateReceiptInput): { receipt: DeliveryReceipt; isDuplicate: boolean } {
@@ -126,11 +127,12 @@ export class MemoryDeliveryReceiptStore implements DeliveryReceiptStore {
     const indexKey = this.dedupIndexKey(input.recipient, input.dedupKey);
 
     const existingId = this.byDedup.get(indexKey);
-    if (existingId) {
-      const existing = this.byId.get(existingId);
-      if (existing && (existing.status === 'delivered' || existing.status === 'acknowledged')) {
+    const existing = existingId ? this.byId.get(existingId) : undefined;
+    if (existing) {
+      if (existing.status === 'delivered' || existing.status === 'acknowledged') {
         // Generate a duplicate-suppression receipt referencing the original notification
         const duplicateReceiptId = uuidv4();
+        const attempt = Math.max(input.attempt ?? 1, (this.attemptsByDedup.get(indexKey) ?? 0) + 1);
         const receipt: DeliveryReceipt = {
           receiptId: duplicateReceiptId,
           notificationId: existing.notificationId,
@@ -138,7 +140,7 @@ export class MemoryDeliveryReceiptStore implements DeliveryReceiptStore {
           recipient: input.recipient,
           channel,
           status: 'duplicate_suppressed',
-          attempt: existing.attempt + 1,
+          attempt,
           deliveredAt,
           receiptHash: '',
           acknowledgedAt: null,
@@ -150,6 +152,7 @@ export class MemoryDeliveryReceiptStore implements DeliveryReceiptStore {
         };
         receipt.receiptHash = computeReceiptHash(receipt);
         this.byId.set(duplicateReceiptId, receipt);
+        this.attemptsByDedup.set(indexKey, attempt);
 
         const recList = this.byRecipient.get(input.recipient) ?? [];
         recList.push(duplicateReceiptId);
@@ -161,7 +164,7 @@ export class MemoryDeliveryReceiptStore implements DeliveryReceiptStore {
 
     const receiptId = uuidv4();
     const status = input.status ?? 'delivered';
-    const attempt = input.attempt ?? 1;
+    const attempt = Math.max(input.attempt ?? 1, (this.attemptsByDedup.get(indexKey) ?? 0) + 1);
 
     const receipt: DeliveryReceipt = {
       receiptId,
@@ -180,6 +183,7 @@ export class MemoryDeliveryReceiptStore implements DeliveryReceiptStore {
 
     this.byId.set(receiptId, receipt);
     this.byDedup.set(indexKey, receiptId);
+    this.attemptsByDedup.set(indexKey, attempt);
 
     const recList = this.byRecipient.get(input.recipient) ?? [];
     recList.push(receiptId);
@@ -228,6 +232,8 @@ export class MemoryDeliveryReceiptStore implements DeliveryReceiptStore {
   acknowledgeReceipt(recipient: string, receiptId: string, now: Date = new Date()): DeliveryReceipt | null {
     const receipt = this.byId.get(receiptId);
     if (!receipt || receipt.recipient !== recipient) return null;
+    if (receipt.status === 'acknowledged') return { ...receipt };
+    if (receipt.status !== 'delivered') return null;
 
     receipt.status = 'acknowledged';
     receipt.acknowledgedAt = now.toISOString();
@@ -239,6 +245,7 @@ export class MemoryDeliveryReceiptStore implements DeliveryReceiptStore {
   clear(): void {
     this.byId.clear();
     this.byDedup.clear();
+    this.attemptsByDedup.clear();
     this.byRecipient.clear();
   }
 }
