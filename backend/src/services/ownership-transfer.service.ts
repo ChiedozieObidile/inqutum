@@ -27,6 +27,7 @@ import {
   InvalidTransferStateError,
   InvalidTargetOwnerError,
 } from '../domain/ownership-transfer';
+import { InvariantValidator } from '../domain/state-invariants';
 
 export interface OwnershipTransferAuditEntry {
   id: string;
@@ -99,6 +100,16 @@ export class OwnershipTransferService {
     if (!input.targetOwnerId || input.targetOwnerId.trim().length === 0) {
       throw new InvalidTargetOwnerError('Target owner ID or Stellar public key is required.');
     }
+
+    // Defense-in-depth invariant validation (#518)
+    InvariantValidator.validateOwnershipTransition({
+      entityId: input.resourceId,
+      currentOwnerId: input.currentOwnerId,
+      targetOwnerId: input.targetOwnerId,
+      actorId: input.currentOwnerId,
+      actorRole: 'OWNER',
+      action: 'INITIATE',
+    });
 
     // 4. Check for existing pending transfer for this resource
     const existingTransferId = this.activePendingByResource.get(input.resourceId);
