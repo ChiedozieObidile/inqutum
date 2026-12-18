@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
-import { AlertTriangle, RefreshCw, ServerOff, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, RefreshCw, ServerOff, X } from 'lucide-react';
 import { API_CONFIG, apiErrorMessage, getPublicStatus, healthCheck } from '@/lib/api';
 import {
   API_STATUS_BANNER_COPY,
@@ -9,6 +9,11 @@ import {
   resolveStatusBanner,
 } from '@/lib/api-status-banner-contract';
 import { initialApiStatusAnnouncement, nextApiStatusAnnouncement } from '@/lib/api-status-announcement';
+import {
+  initialDependencyRecoveryState,
+  nextDependencyRecoveryState,
+  resolveDependencyFallbackNotice,
+} from '@/lib/dependency-recovery';
 import type { PublicStatusBanner } from '@/lib/public-status';
 
 const STATUS_TONE_CLASSES: Record<PublicStatusBanner['tone'], string> = {
@@ -32,12 +37,18 @@ export default function ApiStatusBanner() {
     API_CONFIG.error,
     initialApiStatusAnnouncement
   );
+  const [recovery, dispatchRecovery] = useReducer(
+    nextDependencyRecoveryState,
+    undefined,
+    initialDependencyRecoveryState
+  );
 
   const check = useCallback(async (manual = false) => {
     if (inFlight.current) return;
     inFlight.current = true;
     setChecking(true);
     announce({ type: 'CHECK_STARTED', manual });
+    dispatchRecovery({ type: 'RECOVERY_CHECK_STARTED' });
     try {
       await healthCheck();
       setError(null);
@@ -47,17 +58,34 @@ export default function ApiStatusBanner() {
         const payload: unknown = await getPublicStatus();
         setStatusPayload(payload);
         // A new state re-shows a banner the user dismissed for the previous one.
-        const nextState = resolveStatusBanner(payload)?.state ?? null;
+        const nextBanner = resolveStatusBanner(payload);
+        const nextState = nextBanner?.state ?? null;
         if (nextState !== lastStatusState.current) {
           lastStatusState.current = nextState;
           setStatusDismissed(false);
         }
+        if (nextBanner) {
+          dispatchRecovery({
+            type: 'DEGRADED_DETECTED',
+            retryAfterSeconds: nextBanner.retryAfterSeconds,
+          });
+        } else {
+          dispatchRecovery({ type: 'RECOVERY_SUCCEEDED' });
+        }
       } catch {
         setStatusPayload(null);
+        dispatchRecovery({ type: 'RECOVERY_SUCCEEDED' });
       }
     } catch (cause) {
+      const notice = resolveDependencyFallbackNotice({ error: cause });
       setError(apiErrorMessage(cause));
       announce({ type: 'CHECK_FAILED', manual });
+      dispatchRecovery({
+        type: 'OUTAGE_DETECTED',
+        dependency: notice.dependency,
+        retryAfterSeconds: notice.retryAfterSeconds,
+        correlationId: notice.correlationId ?? undefined,
+      });
     } finally {
       inFlight.current = false;
       setChecking(false);
@@ -79,10 +107,54 @@ export default function ApiStatusBanner() {
     };
   }, [check]);
 
+  // Bounded automatic recovery check during outages, respecting server Retry-After.
+  useEffect(() => {
+    if (recovery.phase !== 'outage' || !recovery.canAutoRetry || !recovery.nextRetryMs) return;
+    const timer = window.setTimeout(() => {
+      void check(false);
+    }, recovery.nextRetryMs);
+    return () => window.clearTimeout(timer);
+  }, [recovery.phase, recovery.canAutoRetry, recovery.nextRetryMs, recovery.attempt, check]);
+
+  // Auto-dismiss transient "recovered" confirmation after 6 seconds.
+  useEffect(() => {
+    if (recovery.phase !== 'recovered') return;
+    const timer = window.setTimeout(() => {
+      dispatchRecovery({ type: 'DISMISS_RECOVERED' });
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [recovery.phase]);
+
   const region = (
-    <div role="status" aria-live="polite" className="sr-only">
-      {announcement.polite}
-    </div>
+    <>
+      <div role="status" aria-live="polite" className="sr-only">
+        {announcement.polite}
+      </div>
+      {recovery.phase === 'recovered' && (
+        <aside
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-4 right-4 sm:left-auto sm:max-w-lg z-[100] bg-emerald-900 text-white rounded-2xl shadow-2xl p-4"
+        >
+          <div className="flex items-start gap-3">
+            <CheckCircle2 className="w-5 h-5 mt-0.5 shrink-0" aria-hidden="true" />
+            <div className="flex-1">
+              <p className="font-semibold">Connection restored</p>
+              <p className="text-sm text-emerald-100 mt-1">
+                All Quittance services are available again.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => dispatchRecovery({ type: 'DISMISS_RECOVERED' })}
+              aria-label="Dismiss recovery notice"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </aside>
+      )}
+    </>
   );
   const banner = resolveApiStatusViewModel({ error, statusPayload });
 
@@ -145,6 +217,16 @@ export default function ApiStatusBanner() {
           <div className="flex-1">
             <p className="font-semibold">{API_STATUS_BANNER_COPY.connectionTitle}</p>
             <p className="text-sm text-red-100 mt-1">{banner.message}</p>
+            {recovery.nextRetryMs && recovery.canAutoRetry && (
+              <p className="text-xs text-red-200 mt-1">
+                Retrying automatically in {Math.ceil(recovery.nextRetryMs / 1000)}s (attempt {recovery.attempt}/{recovery.maxAutoRetries}).
+              </p>
+            )}
+            {recovery.correlationId && (
+              <p className="text-xs font-mono text-red-200 mt-1">
+                Ref: {recovery.correlationId}
+              </p>
+            )}
             <button
               type="button"
               onClick={() => void check(true)}

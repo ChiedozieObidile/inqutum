@@ -10,6 +10,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'node:crypto';
 import { sanitizeForLogging } from '../observability/telemetry';
+import { getCorrelationId } from '../observability/correlation';
 import { eventLedger, type EventLedger } from './event-ledger';
 
 export type AuditAction =
@@ -147,7 +148,7 @@ export class MemoryAuditStore {
       beforeState: input.beforeState ? sanitizeForLogging(input.beforeState) : null,
       afterState: input.afterState ? sanitizeForLogging(input.afterState) : null,
       metadata: input.metadata ? sanitizeForLogging(input.metadata) : undefined,
-      correlationId: input.correlationId,
+      correlationId: input.correlationId ?? getCorrelationId(),
       previousHash,
     };
     const event: AuditEvent = { ...eventWithoutHash, hash: hashEvent(eventWithoutHash) };

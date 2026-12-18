@@ -18,6 +18,7 @@ import { registerJobHandlers, scheduleReconciliation, startExpiryScheduler } fro
 import { ReconciliationService } from './ops/reconciliation';
 import { publicStatusService } from './ops/public-status';
 import { buildUserSafeErrorResponse, classifyError } from './errors/error-taxonomy';
+import { sendProblemDetails } from './errors/problem-details';
 import { validateEnvironment } from './config/env-validator';
 import { strictInputLimitsMiddleware } from './security/input-limits';
 
@@ -84,11 +85,14 @@ app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
   const status = (err as any).code === 'CORS_ORIGIN_DENIED' ? 403 : classified.httpStatus || 500;
   const payload = buildUserSafeErrorResponse(err, req.correlationId);
 
-  res.status(status).json(payload);
+  sendProblemDetails(res, status, {
+    ...payload,
+    code: (err as any).code === 'CORS_ORIGIN_DENIED' ? 'CORS_ORIGIN_DENIED' : payload.code,
+  });
 });
 
 app.use((req: Request, res: Response) => {
-  res.status(404).json({
+  sendProblemDetails(res, 404, {
     success: false,
     code: 'NOT_FOUND',
     error: 'Endpoint not found',
