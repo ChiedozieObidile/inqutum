@@ -1558,7 +1558,18 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
 
   router.post('/ops/ownership-transfers/:id/accept', admin, (req, res) => {
     try {
-      const record = ownershipTransfers.acceptTransfer(req.params.id, req.body?.acceptorId);
+      const headerIdempotencyKey = req.get('idempotency-key');
+      const idempotencyKey =
+        typeof req.body?.idempotencyKey === 'string'
+          ? req.body.idempotencyKey
+          : typeof headerIdempotencyKey === 'string'
+            ? headerIdempotencyKey
+            : undefined;
+      const record = ownershipTransfers.acceptTransfer(
+        req.params.id,
+        req.body?.acceptorId,
+        idempotencyKey ? { idempotencyKey } : undefined,
+      );
       return res.json({ success: true, data: record, correlationId: req.correlationId });
     } catch (err) {
       if (err instanceof OwnershipTransferError) {
@@ -1669,7 +1680,13 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
       return res.json({ success: true, data: page, correlationId: req.correlationId });
     } catch (err) {
       if (err instanceof PolicyPreviewError) {
-        return fail(res, req, err.httpStatus, err.code, err.message);
+        return res.status(err.httpStatus).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+          retryGuidance: err.retryGuidance,
+          correlationId: req.correlationId,
+        });
       }
       if (err instanceof PolicySimulationPermissionError || err instanceof PolicySimulationValidationError) {
         const explanation = explainRejection(err, { correlationId: req.correlationId });
@@ -1698,6 +1715,7 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     }
     try {
       const body = req.body ?? {};
+      const headerIdempotencyKey = req.get('idempotency-key');
       const input: SecurityEventInvalidationInput = {
         subjectId: String(body.subjectId ?? ''),
         kind: body.kind,
@@ -1706,6 +1724,13 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
         correlationId: req.correlationId,
         ip: req.ip,
         userAgent: req.get('user-agent'),
+        idempotencyKey:
+          typeof body.idempotencyKey === 'string'
+            ? body.idempotencyKey
+            : typeof headerIdempotencyKey === 'string'
+              ? headerIdempotencyKey
+              : undefined,
+        actorRole: typeof body.actorRole === 'string' ? body.actorRole : undefined,
       };
       const result = securityInvalidator.invalidate(input);
       return res.status(200).json({ success: true, data: result, correlationId: req.correlationId });
