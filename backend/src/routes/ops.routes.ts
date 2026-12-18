@@ -114,6 +114,12 @@ import { ReconciliationError, ReconciliationService } from '../ops/reconciliatio
 import { EventLedger, eventLedger } from '../audit/event-ledger';
 import { FeatureRolloutController, featureRollout } from '../config/feature-rollout';
 import { registerGovernanceRoutes } from './governance.routes';
+import {
+  InvariantMonitorService,
+  InvariantMonitorUnavailableError,
+  UnauthorizedInvariantMonitorError,
+  type InvariantDomain,
+} from '../ops/invariant-monitor';
 
 export interface OpsRouterOptions {
   storage: InvoiceStorage;
@@ -182,6 +188,8 @@ export interface OpsRouterOptions {
    * Pass null to disable the invalidation route (403).
    */
   securityInvalidator?: SecurityEventInvalidator | null;
+  /** Balance and ownership invariant monitor (#464). Defaults to one over `storage`. */
+  invariantMonitor?: InvariantMonitorService;
 }
 
 function defaultApprovals(): MaintainerApprovalService | null {
@@ -295,6 +303,12 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
   const syntheticMonitor = options.syntheticMonitor ?? new SyntheticJourneyMonitor({ storage: options.storage });
   const recoveryRunner =
     options.recoveryRunner ?? new IncidentRecoveryRunner({ storage: options.storage, jobs: options.jobs });
+  const invariantMonitor =
+    options.invariantMonitor ??
+    new InvariantMonitorService({
+      storage: options.storage,
+      ownershipSnapshotProvider: () => ownershipTransfers.getOwnershipSnapshot(),
+    });
 
   if (approvals && options.jobs) {
     const jobs = options.jobs;
@@ -1684,6 +1698,66 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     } catch (err) {
       next(err);
     }
+  });
+
+  // -- Balance & ownership invariant monitoring (#464) -----------------------
+
+  router.post('/ops/invariants/check', admin, async (req, res, next) => {
+    try {
+      const rawDomains = Array.isArray(req.body?.domains) ? req.body.domains : undefined;
+      if (
+        rawDomains &&
+        !rawDomains.every((d: unknown) => d === 'BALANCE' || d === 'OWNERSHIP')
+      ) {
+        return fail(
+          res,
+          req,
+          400,
+          'INVALID_INVARIANT_DOMAINS',
+          'domains must be a subset of ["BALANCE", "OWNERSHIP"]'
+        );
+      }
+      const actorId = typeof req.body?.actorId === 'string' && req.body.actorId.trim()
+        ? req.body.actorId.trim()
+        : 'ops-admin';
+      const actorRole = typeof req.body?.actorRole === 'string' && req.body.actorRole.trim()
+        ? req.body.actorRole.trim()
+        : 'ADMIN';
+      const maxRetries = typeof req.body?.maxRetries === 'number' ? req.body.maxRetries : undefined;
+
+      const report = await invariantMonitor.runSweepWithRetry({
+        actor: { id: actorId, role: actorRole },
+        domains: rawDomains as InvariantDomain[] | undefined,
+        maxRetries,
+      });
+
+      return res.status(report.status === 'critical' ? 409 : 200).json({
+        success: report.status !== 'critical',
+        data: report,
+        correlationId: req.correlationId,
+      });
+    } catch (err) {
+      if (
+        err instanceof UnauthorizedInvariantMonitorError ||
+        err instanceof InvariantMonitorUnavailableError
+      ) {
+        return fail(res, req, err.httpStatus, err.code, err.message);
+      }
+      next(err);
+    }
+  });
+
+  router.get('/ops/invariants/status', admin, (req, res) => {
+    const limit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) || 20 : 20;
+    const latest = invariantMonitor.getLatestReport();
+    return res.json({
+      success: true,
+      data: {
+        latest,
+        history: invariantMonitor.getRecentReports(limit),
+      },
+      correlationId: req.correlationId,
+    });
   });
 
   return router;

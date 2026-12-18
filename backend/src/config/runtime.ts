@@ -80,7 +80,15 @@ export function corsOptions(env: RuntimeEnvironment = process.env || {}): CorsOp
     methods: ['GET', 'POST', 'OPTIONS'],
     // Idempotency-Key lets a browser retry POST /invoices/:id/send-email safely (#289).
     allowedHeaders: ['Content-Type', 'Accept', 'X-Correlation-ID', 'X-Request-ID', 'Idempotency-Key'],
-    exposedHeaders: ['X-Correlation-ID', 'X-Request-ID'],
+    // Expose correlation and RFC 9110 / degraded-mode headers to cross-origin browsers (#463, #466).
+    exposedHeaders: [
+      'X-Correlation-ID',
+      'X-Request-ID',
+      'Retry-After',
+      'X-Degraded-Mode',
+      'X-Degraded-Dependency',
+      'X-Degraded-Capability',
+    ],
     maxAge: 86400,
     origin(origin, callback) {
       // Health checks, curl and server-to-server calls do not carry Origin.

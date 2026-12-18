@@ -7,6 +7,7 @@ import {
   resolveApiConfig,
   toApiError,
 } from './api-runtime';
+import { ensureRequestCorrelationId, extractCorrelationId } from './correlation';
 
 const USE_MOCK_API = process.env.NEXT_PUBLIC_USE_MOCK === 'true';
 export const API_CONFIG = resolveApiConfig(
@@ -23,11 +24,33 @@ const api = axios.create({
   },
 });
 
+api.interceptors.request.use((config) => {
+  ensureRequestCorrelationId(config);
+  return config;
+});
+
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    const serverCorrelationId = extractCorrelationId(response);
+    if (
+      serverCorrelationId &&
+      response.data &&
+      typeof response.data === 'object' &&
+      !Array.isArray(response.data) &&
+      !response.data.correlationId
+    ) {
+      response.data.correlationId = serverCorrelationId;
+    }
+    return response;
+  },
   (error) => {
     const normalized = toApiError(error);
-    console.error('API Error:', normalized.code, normalized.message);
+    console.error(
+      'API Error:',
+      normalized.code,
+      normalized.message,
+      normalized.correlationId ? `[correlationId=${normalized.correlationId}]` : ''
+    );
     return Promise.reject(normalized);
   }
 );
