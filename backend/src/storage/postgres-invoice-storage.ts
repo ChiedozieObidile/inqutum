@@ -2,7 +2,7 @@ import invoiceService, { InvoiceService } from '../services/invoice.service';
 import { CreateInvoiceInput } from '../utils/validation';
 import type { InvoiceCursor } from './invoice-cursor';
 import type { InvoiceStats } from './invoice-stats';
-import type { InvoiceStorage, OverduePendingInvoices, PayerInfo, StoredInvoice } from './invoice-storage';
+import type { InvoiceEditableFields, InvoiceStorage, OverduePendingInvoices, PayerInfo, StoredInvoice } from './invoice-storage';
 import { auditStore, AuditEvent, AuditFilter, AuditQueryResult } from '../audit/audit-service';
 
 /**
@@ -45,6 +45,14 @@ export class PostgresInvoiceStorage implements InvoiceStorage {
 
   async cancelInvoice(id: string, expectedVersion?: number): Promise<StoredInvoice> {
     return this.service.cancelInvoice(id, expectedVersion);
+  }
+
+  async updateInvoice(
+    id: string,
+    changes: Partial<InvoiceEditableFields>,
+    expectedVersion?: number
+  ): Promise<StoredInvoice> {
+    return this.service.updateInvoice(id, changes, expectedVersion);
   }
 
   async markAsPaid(
