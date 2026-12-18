@@ -307,6 +307,15 @@ export const API_CONTRACT: ContractEndpoint[] = [
     responses: [200, 400, 404, 409],
   },
   {
+    method: 'PUT',
+    path: '/api/invoices/:id',
+    group: 'public',
+    surfaces: BOTH,
+    auth: 'none',
+    summary: 'Apply a concurrent-edit safe update via deterministic three-way merge.',
+    responses: [200, 400, 403, 404, 409],
+  },
+  {
     method: 'POST',
     path: '/api/invoices/:id/verify',
     group: 'public',
@@ -880,6 +889,15 @@ export const API_CONTRACT: ContractEndpoint[] = [
     auth: 'admin',
     summary: 'Set or clear a feature-flag override. Also needs X-Capability-Token; writes audit evidence first.',
     responses: [200, 400, 401, 403, 404, 409, 503],
+  },
+  {
+    method: 'POST',
+    path: '/api/ops/audit-receipts/verify',
+    group: 'admin',
+    surfaces: PG_ONLY,
+    auth: 'admin',
+    summary: 'Verify a signed audit receipt for an administrative change, optionally against its stored audit event.',
+    responses: [200, 400, 401, 403, 404, 503],
   },
   {
     method: 'GET',

@@ -102,5 +102,9 @@ export function redactErrorMessage(message: unknown): string {
   }
   // Strip out any trailing stack trace lines if accidentally embedded in the message
   const firstLine = message.split('\n')[0] ?? '';
-  return redactSensitiveText(firstLine);
+  const withoutSql = firstLine.replace(
+    /\b(?:SELECT\s+[\s\S]*?\s+FROM|INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM)\b[^;]*(?:;|$)?/gi,
+    '[REDACTED_SQL]'
+  );
+  return redactSensitiveText(withoutSql);
 }

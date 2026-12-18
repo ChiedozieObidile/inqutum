@@ -43,6 +43,12 @@ export interface StoredInvoice {
   version?: number;
 }
 
+/** Editable, non-financial invoice fields the conflict resolver may merge (#522). */
+export type InvoiceEditableFields = Pick<
+  StoredInvoice,
+  'description' | 'customerName' | 'customerEmail' | 'sellerName' | 'sellerEmail' | 'metadata' | 'expiresAt'
+>;
+
 export interface PayerInfo {
   payerName?: string;
   payerEmail?: string;
@@ -78,6 +84,15 @@ export interface InvoiceStorage {
     after?: InvoiceCursor
   ): Promise<StoredInvoice[]>;
   cancelInvoice(id: string, expectedVersion?: number): Promise<StoredInvoice>;
+  /**
+   * Apply an already-merged editable-field delta to a PENDING invoice (#522).
+   * Bumps `version`; the same optimistic-concurrency contract as cancel.
+   */
+  updateInvoice(
+    id: string,
+    changes: Partial<InvoiceEditableFields>,
+    expectedVersion?: number
+  ): Promise<StoredInvoice>;
   markAsPaid(
     id: string,
     txHash: string,
