@@ -1526,7 +1526,18 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
 
   router.post('/ops/ownership-transfers/:id/accept', admin, (req, res) => {
     try {
-      const record = ownershipTransfers.acceptTransfer(req.params.id, req.body?.acceptorId);
+      const headerIdempotencyKey = req.get('idempotency-key');
+      const idempotencyKey =
+        typeof req.body?.idempotencyKey === 'string'
+          ? req.body.idempotencyKey
+          : typeof headerIdempotencyKey === 'string'
+            ? headerIdempotencyKey
+            : undefined;
+      const record = ownershipTransfers.acceptTransfer(
+        req.params.id,
+        req.body?.acceptorId,
+        idempotencyKey ? { idempotencyKey } : undefined,
+      );
       return res.json({ success: true, data: record, correlationId: req.correlationId });
     } catch (err) {
       if (err instanceof OwnershipTransferError) {
