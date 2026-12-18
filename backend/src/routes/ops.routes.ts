@@ -114,6 +114,7 @@ import { ReconciliationError, ReconciliationService } from '../ops/reconciliatio
 import { EventLedger, eventLedger } from '../audit/event-ledger';
 import { FeatureRolloutController, featureRollout } from '../config/feature-rollout';
 import { registerGovernanceRoutes } from './governance.routes';
+import { verifyAuditReceipt, receiptKeyFromEnv, RECEIPT_KEY_ENV } from '../audit/audit-receipt';
 
 export interface OpsRouterOptions {
   storage: InvoiceStorage;
@@ -182,6 +183,8 @@ export interface OpsRouterOptions {
    * Pass null to disable the invalidation route (403).
    */
   securityInvalidator?: SecurityEventInvalidator | null;
+  /** Environment read for the audit receipt signing key (#530). Defaults to process.env. */
+  receiptEnv?: Record<string, string | undefined>;
 }
 
 function defaultApprovals(): MaintainerApprovalService | null {
@@ -295,6 +298,12 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
   const syntheticMonitor = options.syntheticMonitor ?? new SyntheticJourneyMonitor({ storage: options.storage });
   const recoveryRunner =
     options.recoveryRunner ?? new IncidentRecoveryRunner({ storage: options.storage, jobs: options.jobs });
+  const invariantMonitor =
+    options.invariantMonitor ??
+    new InvariantMonitorService({
+      storage: options.storage,
+      ownershipSnapshotProvider: () => ownershipTransfers.getOwnershipSnapshot(),
+    });
 
   if (approvals && options.jobs) {
     const jobs = options.jobs;
@@ -870,6 +879,43 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     capabilities,
     ledger: options.ledger ?? eventLedger,
     rollout: options.rollout ?? featureRollout,
+  });
+
+  // -- Signed audit receipt verification (#530) ------------------------------
+  // Verifies a detached receipt without needing the audit event: signature
+  // first (constant-time), then claims. When an auditEventId is supplied the
+  // receipt is additionally checked against that stored event (id, hash, actor,
+  // scope and state digests), so an operator can prove a receipt describes a
+  // recorded change and not merely a well-signed token.
+  router.post('/ops/audit-receipts/verify', admin, (req, res, next) => {
+    try {
+      const receipt = typeof req.body?.receipt === 'string' ? req.body.receipt : '';
+      if (!receipt) {
+        return fail(res, req, 400, 'INVALID_RECEIPT_VERIFICATION', 'receipt (a signed receipt string) is required');
+      }
+      let key: string | null;
+      try {
+        key = receiptKeyFromEnv(options.receiptEnv ?? process.env);
+      } catch {
+        return fail(res, req, 503, 'RECEIPT_KEY_INVALID', 'The audit receipt signing key is configured but invalid; verification is unavailable');
+      }
+      if (key === null) {
+        return fail(res, req, 503, 'RECEIPT_KEY_MISSING', `${RECEIPT_KEY_ENV} is not set, so receipts cannot be verified by this instance`);
+      }
+      const eventId = typeof req.body?.auditEventId === 'string' && req.body.auditEventId !== '' ? req.body.auditEventId : null;
+      const event = eventId ? auditStore.getAuditEvents({ limit: 500 }).events.find((e) => e.id === eventId) ?? null : null;
+      if (eventId && !event) {
+        return fail(res, req, 404, 'RECEIPT_EVENT_NOT_FOUND', 'No retained audit event has that id');
+      }
+      const outcome = verifyAuditReceipt(receipt, key, event ?? undefined);
+      res.json({
+        success: outcome.valid,
+        data: outcome,
+        correlationId: req.correlationId,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Stale projection detection and repair recommendations (Issue #269)
@@ -1512,7 +1558,18 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
 
   router.post('/ops/ownership-transfers/:id/accept', admin, (req, res) => {
     try {
-      const record = ownershipTransfers.acceptTransfer(req.params.id, req.body?.acceptorId);
+      const headerIdempotencyKey = req.get('idempotency-key');
+      const idempotencyKey =
+        typeof req.body?.idempotencyKey === 'string'
+          ? req.body.idempotencyKey
+          : typeof headerIdempotencyKey === 'string'
+            ? headerIdempotencyKey
+            : undefined;
+      const record = ownershipTransfers.acceptTransfer(
+        req.params.id,
+        req.body?.acceptorId,
+        idempotencyKey ? { idempotencyKey } : undefined,
+      );
       return res.json({ success: true, data: record, correlationId: req.correlationId });
     } catch (err) {
       if (err instanceof OwnershipTransferError) {
@@ -1623,7 +1680,13 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
       return res.json({ success: true, data: page, correlationId: req.correlationId });
     } catch (err) {
       if (err instanceof PolicyPreviewError) {
-        return fail(res, req, err.httpStatus, err.code, err.message);
+        return res.status(err.httpStatus).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+          retryGuidance: err.retryGuidance,
+          correlationId: req.correlationId,
+        });
       }
       if (err instanceof PolicySimulationPermissionError || err instanceof PolicySimulationValidationError) {
         const explanation = explainRejection(err, { correlationId: req.correlationId });
@@ -1652,6 +1715,7 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     }
     try {
       const body = req.body ?? {};
+      const headerIdempotencyKey = req.get('idempotency-key');
       const input: SecurityEventInvalidationInput = {
         subjectId: String(body.subjectId ?? ''),
         kind: body.kind,
@@ -1660,6 +1724,13 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
         correlationId: req.correlationId,
         ip: req.ip,
         userAgent: req.get('user-agent'),
+        idempotencyKey:
+          typeof body.idempotencyKey === 'string'
+            ? body.idempotencyKey
+            : typeof headerIdempotencyKey === 'string'
+              ? headerIdempotencyKey
+              : undefined,
+        actorRole: typeof body.actorRole === 'string' ? body.actorRole : undefined,
       };
       const result = securityInvalidator.invalidate(input);
       return res.status(200).json({ success: true, data: result, correlationId: req.correlationId });
@@ -1684,6 +1755,66 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     } catch (err) {
       next(err);
     }
+  });
+
+  // -- Balance & ownership invariant monitoring (#464) -----------------------
+
+  router.post('/ops/invariants/check', admin, async (req, res, next) => {
+    try {
+      const rawDomains = Array.isArray(req.body?.domains) ? req.body.domains : undefined;
+      if (
+        rawDomains &&
+        !rawDomains.every((d: unknown) => d === 'BALANCE' || d === 'OWNERSHIP')
+      ) {
+        return fail(
+          res,
+          req,
+          400,
+          'INVALID_INVARIANT_DOMAINS',
+          'domains must be a subset of ["BALANCE", "OWNERSHIP"]'
+        );
+      }
+      const actorId = typeof req.body?.actorId === 'string' && req.body.actorId.trim()
+        ? req.body.actorId.trim()
+        : 'ops-admin';
+      const actorRole = typeof req.body?.actorRole === 'string' && req.body.actorRole.trim()
+        ? req.body.actorRole.trim()
+        : 'ADMIN';
+      const maxRetries = typeof req.body?.maxRetries === 'number' ? req.body.maxRetries : undefined;
+
+      const report = await invariantMonitor.runSweepWithRetry({
+        actor: { id: actorId, role: actorRole },
+        domains: rawDomains as InvariantDomain[] | undefined,
+        maxRetries,
+      });
+
+      return res.status(report.status === 'critical' ? 409 : 200).json({
+        success: report.status !== 'critical',
+        data: report,
+        correlationId: req.correlationId,
+      });
+    } catch (err) {
+      if (
+        err instanceof UnauthorizedInvariantMonitorError ||
+        err instanceof InvariantMonitorUnavailableError
+      ) {
+        return fail(res, req, err.httpStatus, err.code, err.message);
+      }
+      next(err);
+    }
+  });
+
+  router.get('/ops/invariants/status', admin, (req, res) => {
+    const limit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) || 20 : 20;
+    const latest = invariantMonitor.getLatestReport();
+    return res.json({
+      success: true,
+      data: {
+        latest,
+        history: invariantMonitor.getRecentReports(limit),
+      },
+      correlationId: req.correlationId,
+    });
   });
 
   return router;
