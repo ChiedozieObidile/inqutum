@@ -144,18 +144,34 @@ export class MemoryNotificationStore {
   private byDedup = new Map<string, string>();
   private byRecipient = new Map<string, string[]>();
 
-  /** Returns the existing notification (created=false) if the dedup key was already used. */
+  /**
+   * Dedup keys are scoped to their recipient: the same logical event may
+   * legitimately notify two different wallets (for example seller and payer),
+   * while a replay for the same wallet must still be suppressed.
+   */
+  private dedupIndexKey(recipient: string, dedupKey: string): string {
+    return `${recipient}:${dedupKey}`;
+  }
+
+  /** Returns the existing notification (created=false) if the recipient already received this dedup key. */
   insert(n: Notification): { notification: Notification; created: boolean } {
     validateNotification(n);
 
-    const existingId = this.byDedup.get(n.dedupKey);
+    const indexKey = this.dedupIndexKey(n.recipient, n.dedupKey);
+    const existingId = this.byDedup.get(indexKey);
     if (existingId) return { notification: this.byId.get(existingId)!, created: false };
     this.byId.set(n.id, n);
-    this.byDedup.set(n.dedupKey, n.id);
+    this.byDedup.set(indexKey, n.id);
     const ids = this.byRecipient.get(n.recipient) ?? [];
     ids.push(n.id);
     this.byRecipient.set(n.recipient, ids);
     return { notification: n, created: true };
+  }
+
+  /** Existing notification for a recipient/dedup-key pair, if any. */
+  getByDedupKey(recipient: string, dedupKey: string): Notification | undefined {
+    const id = this.byDedup.get(this.dedupIndexKey(recipient, dedupKey));
+    return id ? this.byId.get(id) : undefined;
   }
 
   listForRecipient(recipient: string): Notification[] {

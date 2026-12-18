@@ -458,7 +458,11 @@ export function planImport(rows: RawImportRow[], options: PlanOptions = {}): Imp
     for (const field of MUTABLE_FIELDS) {
       if (!validated.supplied.includes(field)) continue;
       const next = normalisedField(validated, field);
-      const current = (match as unknown as Record<string, unknown>)[field] ?? null;
+      let current = (match as unknown as Record<string, unknown>)[field] ?? null;
+      if (field === 'metadata' && current && typeof current === 'object' && !Array.isArray(current)) {
+        const { _provenance: _ignored, ...userMeta } = current as Record<string, unknown>;
+        current = Object.keys(userMeta).length > 0 ? userMeta : null;
+      }
       if (!sameValue(next, current)) changes![field] = { from: current, to: next };
     }
 

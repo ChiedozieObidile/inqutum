@@ -217,6 +217,34 @@ export class InvoiceMemoryService {
     return updated;
   }
 
+  /** Apply a merged editable-field delta to a PENDING invoice (#522). */
+  async updateInvoice(
+    invoiceId: string,
+    updates: Partial<Pick<StoredInvoice, 'description' | 'customerName' | 'customerEmail' | 'sellerName' | 'sellerEmail' | 'metadata' | 'expiresAt'>>,
+    expectedVersion?: number
+  ): Promise<StoredInvoice> {
+    const invoice = this.storage.getInvoiceById(invoiceId);
+    if (!invoice) {
+      throw new Error('Invoice not found or already processed');
+    }
+    if (invoice.status !== 'PENDING') {
+      throw new Error('Invoice not found or already processed');
+    }
+    if (expectedVersion !== undefined) {
+      checkVersion(expectedVersion, invoice.version ?? 1);
+    }
+    if (!updates || Object.keys(updates).length === 0) {
+      return invoice;
+    }
+    this.invoiceCache.invalidate(invoiceId);
+    const updated = this.storage.updateInvoice(invoiceId, updates as Partial<StoredInvoice>, expectedVersion);
+    if (!updated) {
+      throw new Error('Invoice not found or already processed');
+    }
+    this.invoiceCache.set(invoiceId, updated);
+    return updated;
+  }
+
   async findOverduePendingInvoices(cutoff: Date, limit: number) {
     const overdue = this.storage.findOverduePending(cutoff);
     return { total: overdue.length, invoices: overdue.slice(0, limit) };

@@ -13,8 +13,10 @@ import assert from 'node:assert/strict';
 import { RETENTION_SWEEP_JOB, type RetentionSweepPayload } from '../src/db/retention';
 import {
   RetentionVerificationError,
+  digestDeletionManifest,
   registerRetentionJob,
   runRetentionSweep,
+  verifyDeletionManifest,
   type RetentionDatabase,
 } from '../src/db/retention-sweep';
 import { JobWorker } from '../src/jobs/worker';
@@ -389,5 +391,46 @@ describe('Apply path — authorization', () => {
     const result = await invoke(worker, { dryRun: false });
 
     assert.equal(result.deleted, 3);
+  });
+});
+
+
+describe('Deletion manifest', () => {
+  it('records exactly the deleted ids and a verifiable digest', async () => {
+    const state = seed();
+    const { result } = await runRetentionSweep(fakeDb(state), { now: NOW, dryRun: false });
+
+    assert.deepEqual(result.deletionManifest, {
+      invoices: ['i-old-1', 'i-old-2'],
+      payment_events: ['e-old'],
+    });
+    assert.equal(digestDeletionManifest(result.deletionManifest), result.manifestDigest);
+    assert.equal(verifyDeletionManifest(result.deletionManifest, result.manifestDigest), true);
+  });
+
+  it('is order-independent but detects any tampering', async () => {
+    const state = seed();
+    const { result } = await runRetentionSweep(fakeDb(state), { now: NOW, dryRun: false });
+
+    const reordered = {
+      payment_events: [...result.deletionManifest.payment_events].reverse(),
+      invoices: [...result.deletionManifest.invoices].reverse(),
+    };
+    assert.equal(digestDeletionManifest(reordered), result.manifestDigest);
+
+    const removed = { ...result.deletionManifest, invoices: ['i-old-1'] };
+    assert.equal(verifyDeletionManifest(removed, result.manifestDigest), false);
+
+    const extra = { ...result.deletionManifest, jobs: ['j-1'] };
+    assert.equal(verifyDeletionManifest(extra, result.manifestDigest), false);
+  });
+
+  it('a dry run has no manifest and no digest', async () => {
+    const state = seed();
+    const { result } = await runRetentionSweep(fakeDb(state), { now: NOW });
+
+    assert.deepEqual(result.deletionManifest, {});
+    assert.equal(result.manifestDigest, null);
+    assert.equal(verifyDeletionManifest(result.deletionManifest, result.manifestDigest), false);
   });
 });

@@ -8,6 +8,7 @@ import {
   nextApiErrorRetryState,
   resolveApiErrorViewModel,
 } from '@/lib/api-error-state-contract';
+import { resolveDependencyFallbackNotice } from '@/lib/dependency-recovery';
 import type { ClientRejectionExplanation } from '@/lib/rejection-explanation';
 
 interface ApiErrorStateProps {
@@ -28,6 +29,7 @@ export default function ApiErrorState({
   const [retryState, dispatchRetry] = useReducer(nextApiErrorRetryState, { retrying: false });
   const retrying = retryState.retrying;
   const view = resolveApiErrorViewModel({ message, error, explanation });
+  const fallbackNotice = error ? resolveDependencyFallbackNotice({ error }) : null;
 
   const handleRetry = () => {
     if (!onRetry || retrying) return;
@@ -54,6 +56,16 @@ export default function ApiErrorState({
       {view.reasonCode && (
         <p className="text-xs font-mono text-red-700 mt-2" data-testid="rejection-reason-code">
           Code: {view.reasonCode}
+        </p>
+      )}
+      {fallbackNotice?.correlationId && (
+        <p className="text-xs font-mono text-red-700 mt-1" data-testid="error-correlation-id">
+          Ref: {fallbackNotice.correlationId}
+        </p>
+      )}
+      {fallbackNotice && fallbackNotice.retryAfterSeconds > 0 && (
+        <p className="text-xs text-red-800 mt-1" data-testid="error-retry-after">
+          Suggested wait before retry: {fallbackNotice.retryAfterSeconds}s
         </p>
       )}
       {view.recoveryHints.length > 0 && (

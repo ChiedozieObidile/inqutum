@@ -44,6 +44,7 @@ export type LedgerCategory = 'financial' | 'privileged';
 /** Audit actions that belong in the ledger. Anything else stays in the audit trail only. */
 export const LEDGER_ACTION_CATEGORIES: Partial<Record<AuditAction, LedgerCategory>> = {
   INVOICE_CREATED: 'financial',
+  INVOICE_UPDATED: 'financial',
   INVOICE_CANCELLED: 'financial',
   INVOICE_EXPIRED: 'financial',
   PAYMENT_VERIFIED: 'financial',

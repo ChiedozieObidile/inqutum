@@ -6,6 +6,7 @@ import { createInvoiceRouter } from './invoice.routes';
 import { createAuditRouter } from './audit.routes';
 import { createExportRouter } from './export.routes';
 import { createNotificationRouter } from './notification.routes';
+import { createRiskRouter } from './risk.routes';
 import { createEmailRouter } from './email.routes';
 import { createObservabilityRouter } from './observability.routes';
 import { createJobsRouter } from './jobs.routes';
@@ -32,6 +33,8 @@ router.use(createInvoiceRouter({ storage: postgresInvoiceStorage }));
 router.use(createAuditRouter({ storage: postgresInvoiceStorage }));
 router.use(createObservabilityRouter({ storage: postgresInvoiceStorage }));
 router.use(createNotificationRouter());
+// Explainable invoice risk scores for the seller (#550).
+router.use(createRiskRouter({ storage: postgresInvoiceStorage }));
 // Keyed sends are checkpointed in Postgres so a crash mid-send is detected after restart (#289).
 router.use(createEmailRouter({ service: new EmailDeliveryService({ checkpoints: new PostgresCheckpointStore(pool) }) }));
 router.use(createExportRouter({ storage: postgresInvoiceStorage }));

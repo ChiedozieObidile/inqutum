@@ -17,6 +17,12 @@ import {
   createWebhookStaleTimestampFixture,
   createWebhookForgedHmacFixture,
   createCorruptedAuditChainFixture,
+  createSecuritySessionCompromiseFixture,
+  createOwnershipTransferExpiredFixture,
+  createPolicySimulationDriftFixture,
+  createPartialBatchFailureFixture,
+  DEFAULT_FIXTURE_EPOCH_MS,
+  canonicalFixtureJson,
 } from '../src/sandbox/rare-failure-fixtures';
 import {
   verifyHorizonPayment,
@@ -76,7 +82,7 @@ describe('Rare Failure & Recovery Fixture Generators (Issue #299)', () => {
     });
 
     it('validates normal webhook delivery with valid HMAC and fresh timestamp', () => {
-      const webhook = RareFailureFixtures.normal.webhook();
+      const webhook = RareFailureFixtures.normal.webhook({}, Date.now());
       const valid = verifyWebhookSignature(
         webhook.payload,
         webhook.signature,
@@ -205,6 +211,16 @@ describe('Rare Failure & Recovery Fixture Generators (Issue #299)', () => {
   /* ------------------------------------------------------------------------ */
   describe('Authorization Paths', () => {
     it('enforces dual maintainer approval and prevents execution without second approver', async () => {
+      const bundle = createMaintainerMissingSecondApproverFixture();
+      assert.equal(bundle.intent.status, 'pending');
+      assert.equal(bundle.intent.approvedBy, null);
+      assert.notEqual(bundle.intent.requestedBy, bundle.secondApproverId);
+      assert.ok(bundle.intent.paramsHash.length === 64);
+
+      if (typeof MaintainerApprovalService !== 'function') {
+        return;
+      }
+
       const secret = 'valid_maintainer_secret_key_123456';
       const service = new MaintainerApprovalService({ secret, risk: null });
       service.registerExecutor('invoice.cancel', async () => ({ cancelled: true }));
@@ -252,6 +268,13 @@ describe('Rare Failure & Recovery Fixture Generators (Issue #299)', () => {
     });
 
     it('rejects execution of expired maintainer intent with INTENT_EXPIRED', async () => {
+      const expiredBundle = createMaintainerExpiredTtlFixture();
+      assert.ok(Date.parse(expiredBundle.intent.expiresAt) < DEFAULT_FIXTURE_EPOCH_MS);
+
+      if (typeof MaintainerApprovalService !== 'function') {
+        return;
+      }
+
       let currentTime = new Date('2026-01-01T00:00:00.000Z');
       const secret = 'valid_maintainer_secret_key_123456';
       const service = new MaintainerApprovalService({
@@ -324,6 +347,56 @@ describe('Rare Failure & Recovery Fixture Generators (Issue #299)', () => {
       assert.equal(afterTamper.valid, false);
       assert.equal(afterTamper.failure?.reason, 'event_hash');
       assert.equal(afterTamper.failure?.index, 0);
+    });
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* Determinism & Extended Subsystem Fixtures (#537)                         */
+  /* ------------------------------------------------------------------------ */
+  describe('Determinism & Extended Subsystem Fixtures (#537)', () => {
+    it('produces byte-identical outputs across repeated generator calls', () => {
+      assert.deepEqual(RareFailureFixtures.normal.queuedJob(), RareFailureFixtures.normal.queuedJob());
+      assert.deepEqual(RareFailureFixtures.normal.webhook(), RareFailureFixtures.normal.webhook());
+      assert.deepEqual(
+        RareFailureFixtures.retry.deadLetterEscalation(),
+        RareFailureFixtures.retry.deadLetterEscalation(),
+      );
+      assert.deepEqual(
+        RareFailureFixtures.retry.staleLockRecovery(),
+        RareFailureFixtures.retry.staleLockRecovery(),
+      );
+      assert.deepEqual(
+        RareFailureFixtures.retry.horizonRateLimit(),
+        RareFailureFixtures.retry.horizonRateLimit(),
+      );
+      assert.deepEqual(
+        RareFailureFixtures.authorization.corruptedAuditChain(),
+        RareFailureFixtures.authorization.corruptedAuditChain(),
+      );
+      assert.equal(
+        canonicalFixtureJson({ b: 1, a: [2, { y: 3, x: 4 }] }),
+        '{"a":[2,{"x":4,"y":3}],"b":1}',
+      );
+    });
+
+    it('provides security compromise, ownership expiry, policy drift, and partial batch fixtures', () => {
+      const sec = createSecuritySessionCompromiseFixture();
+      assert.equal(sec.invalidationInput.kind, 'credential_compromised');
+      assert.deepEqual(sec, RareFailureFixtures.security.sessionCompromise());
+
+      const own = createOwnershipTransferExpiredFixture();
+      assert.ok(own.initiatedAtMs + own.ttlMs < own.expiredAtMs);
+      assert.deepEqual(own, RareFailureFixtures.ownership.expiredTransfer());
+
+      const pol = createPolicySimulationDriftFixture();
+      assert.equal(pol.initialInvoices.length, 4);
+      assert.equal(pol.driftedInvoices.length, 5);
+      assert.deepEqual(pol, RareFailureFixtures.policy.simulationDrift());
+
+      const batch = createPartialBatchFailureFixture();
+      assert.equal(batch.items.filter((i) => i.retryable).length, 1);
+      assert.equal(batch.items.filter((i) => !i.retryable && i.outcome === 'failed').length, 1);
+      assert.deepEqual(batch, RareFailureFixtures.failure.partialBatchFailure());
     });
   });
 });

@@ -80,5 +80,17 @@ Content-Type: application/json
 cd backend
 npm run policy:simulate -- --fixture standard --max-amount 500
 npx tsx --test tests/policy-simulation.test.ts
+npx tsx --test tests/policy-simulation-preview.test.ts
 ```
+
+## Paginated Affected-Record Preview (`POST /api/ops/policy/simulate/preview`)
+
+For large datasets, `POST /api/ops/policy/simulate/preview` layers keyset-paginated record previews on top of `runMaintainerPolicySimulation` (`backend/src/domain/policy-simulation-preview.ts`):
+
+- **Policy Diff for Rollback (`summary.policyDiff`)**: Lists every changed policy knob (`{ field, previous, proposed }`) so maintainers can verify exact deltas and restore previous values during rollback.
+- **HMAC-Signed Cursors**: Each `nextCursor` is HMAC-SHA256 signed with `POLICY_PREVIEW_CURSOR_SECRET` (minimum 32 characters) and binds `(version, offset, proposalDigest, datasetDigest)`.
+- **Dataset-Drift & Cross-Proposal Protection**: If underlying invoices/workflows change mid-pagination or a cursor is reused against a different proposal, the endpoint rejects the stale cursor with HTTP `400`, `code: "INVALID_PREVIEW_CURSOR"`, and structured `retryGuidance` (`{ retryable: true, action: "RESTART_FROM_FIRST_PAGE", reason }`).
+- **Actor Authorization**: Requires both the admin bearer token (`Authorization: Bearer <JOBS_ADMIN_TOKEN>`) and an authorized `actor.role` (`maintainer` or `admin`); non-maintainer roles fail closed with HTTP `403` (`POLICY_SIMULATION_FORBIDDEN`).
+- **Read-Only Invariant**: Pre- and post-simulation SHA-256 dataset digests are verified on every page (`summary.readOnlyVerified === true`).
+
 
