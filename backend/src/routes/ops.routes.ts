@@ -115,6 +115,20 @@ import { EventLedger, eventLedger } from '../audit/event-ledger';
 import { FeatureRolloutController, featureRollout } from '../config/feature-rollout';
 import { registerGovernanceRoutes } from './governance.routes';
 import { verifyAuditReceipt, receiptKeyFromEnv, RECEIPT_KEY_ENV } from '../audit/audit-receipt';
+import {
+  InvariantMonitorService,
+  UnauthorizedInvariantMonitorError,
+  InvariantMonitorUnavailableError,
+  type InvariantDomain,
+} from '../ops/invariant-monitor';
+import {
+  VersionedEventReplayTool,
+  VersionedReplayAuthorizationError,
+  VersionedReplayInProgressError,
+  VersionedReplayNothingToRollBackError,
+  VersionedReplayValidationError,
+} from '../ops/versioned-event-replay';
+import { OperationCancelledError } from '../ops/cancellation-cleanup';
 
 export interface OpsRouterOptions {
   storage: InvoiceStorage;
@@ -185,6 +199,10 @@ export interface OpsRouterOptions {
   securityInvalidator?: SecurityEventInvalidator | null;
   /** Environment read for the audit receipt signing key (#530). Defaults to process.env. */
   receiptEnv?: Record<string, string | undefined>;
+  /** Balance & ownership invariant monitor (#464). Defaults to one over `storage`. */
+  invariantMonitor?: InvariantMonitorService;
+  /** Versioned event replay tooling (#590). Defaults to process audit trail. */
+  versionedEventReplay?: VersionedEventReplayTool;
 }
 
 function defaultApprovals(): MaintainerApprovalService | null {
@@ -303,6 +321,11 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     new InvariantMonitorService({
       storage: options.storage,
       ownershipSnapshotProvider: () => ownershipTransfers.getOwnershipSnapshot(),
+    });
+  const versionedEventReplay =
+    options.versionedEventReplay ??
+    new VersionedEventReplayTool({
+      events: () => auditStore.listChronological(),
     });
 
   if (approvals && options.jobs) {
@@ -810,11 +833,15 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
   router.post('/ops/capabilities', admin, needCapabilities, (req, res, next) => {
     try {
       const ttlSeconds = req.body?.ttlSeconds;
+      const notBeforeSeconds = req.body?.notBeforeSeconds;
+      const maxUses = req.body?.maxUses;
       const { token, claims } = capabilities!.issue({
         action: String(req.body?.action ?? ''),
         target: String(req.body?.target ?? ''),
         subject: String(req.body?.subject ?? ''),
         ttlMs: ttlSeconds === undefined ? undefined : Number(ttlSeconds) * 1000,
+        notBeforeOffsetMs: notBeforeSeconds === undefined ? undefined : Number(notBeforeSeconds) * 1000,
+        maxUses: maxUses === undefined ? undefined : Number(maxUses),
       });
       // Recorded before the token is returned: no capability exists without evidence.
       auditStore.recordEvent({
@@ -822,7 +849,13 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
         actor: { type: 'maintainer', id: claims.subject, ip: req.ip, userAgent: req.get('user-agent') },
         scope: { entityType: 'system', entityId: claims.target },
         reason: `Capability issued for ${claims.action}`,
-        metadata: { capabilityId: claims.id, action: claims.action, expiresAt: new Date(claims.exp).toISOString() },
+        metadata: {
+          capabilityId: claims.id,
+          action: claims.action,
+          expiresAt: new Date(claims.exp).toISOString(),
+          ...(claims.nbf !== undefined ? { notBefore: new Date(claims.nbf).toISOString() } : {}),
+          ...(claims.maxUses !== undefined ? { maxUses: claims.maxUses } : {}),
+        },
         correlationId: req.correlationId,
       });
       res.status(201).json({
@@ -834,13 +867,80 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
           target: claims.target,
           subject: claims.subject,
           issuedAt: new Date(claims.iat).toISOString(),
+          ...(claims.nbf !== undefined ? { notBefore: new Date(claims.nbf).toISOString() } : {}),
           expiresAt: new Date(claims.exp).toISOString(),
+          maxUses: claims.maxUses ?? 1,
         },
         correlationId: req.correlationId,
       });
     } catch (err) {
       knownError(req, res, err, next);
     }
+  });
+
+  router.post('/ops/capabilities/inspect', admin, needCapabilities, (req, res, next) => {
+    try {
+      const token = req.body?.token ?? req.header('x-capability-token');
+      const inspection = capabilities!.inspectGrant(token);
+      res.json({ success: true, data: inspection, correlationId: req.correlationId });
+    } catch (err) {
+      knownError(req, res, err, next);
+    }
+  });
+
+  router.post('/ops/capabilities/revoke', admin, needCapabilities, (req, res, next) => {
+    try {
+      const { capabilityId, expiresAt, subject, token, reason } = req.body ?? {};
+      const actorId = typeof req.body?.actorId === 'string' && req.body.actorId.trim() ? req.body.actorId.trim() : 'ops-admin';
+      const revokeReason = typeof reason === 'string' && reason.trim().length > 0 ? reason.trim().slice(0, 255) : 'Operator revoked capability grant';
+
+      let revoked = false;
+      let targetEntity = '';
+
+      if (typeof subject === 'string' && subject.trim().length > 0) {
+        revoked = capabilities!.revokeSubject(subject);
+        targetEntity = `subject:${subject.trim()}`;
+      } else if (typeof token === 'string' && token.trim().length > 0) {
+        const inspected = capabilities!.inspectGrant(token);
+        revoked = capabilities!.revokeById(inspected.id, Date.parse(inspected.expiresAt));
+        targetEntity = inspected.id;
+      } else if (typeof capabilityId === 'string' && capabilityId.trim().length > 0) {
+        const expMs = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt ?? ''));
+        if (!Number.isSafeInteger(expMs)) {
+          return fail(res, req, 400, 'CAPABILITY_REQUEST_INVALID', 'expiresAt (ISO string or epoch ms) is required with capabilityId');
+        }
+        revoked = capabilities!.revokeById(capabilityId, expMs);
+        targetEntity = capabilityId.trim();
+      } else {
+        return fail(res, req, 400, 'CAPABILITY_REQUEST_INVALID', 'Provide capabilityId + expiresAt, token, or subject to revoke');
+      }
+
+      auditStore.recordEvent({
+        action: 'MAINTAINER_ACTION',
+        actor: { type: 'maintainer', id: actorId, ip: req.ip, userAgent: req.get('user-agent') },
+        scope: { entityType: 'system', entityId: targetEntity },
+        reason: revokeReason,
+        metadata: { revoked, operation: 'capability.revoke' },
+        correlationId: req.correlationId,
+      });
+
+      res.json({
+        success: true,
+        data: { revoked, target: targetEntity },
+        correlationId: req.correlationId,
+      });
+    } catch (err) {
+      knownError(req, res, err, next);
+    }
+  });
+
+  router.get('/ops/capabilities/stats', admin, needCapabilities, (req, res) => {
+    const pruned = req.query.prune === 'true' ? capabilities!.pruneExpired() : 0;
+    res.json({
+      success: true,
+      data: { ...capabilities!.getStats(), pruned },
+      correlationId: req.correlationId,
+    });
   });
 
   // -- Audited runtime configuration (#292) ----------------------------------
@@ -1054,6 +1154,133 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
         return fail(res, req, 409, 'NOTHING_TO_ROLL_BACK', err.message);
       }
       throw err;
+    }
+  });
+
+  // Versioned event replay tooling with immutable upcasting (#590). Dry run by default.
+  router.post('/ops/events/replay', admin, async (req, res, next) => {
+    const dryRun = req.body?.dryRun !== false;
+    const actorId = typeof req.body?.actorId === 'string' && req.body.actorId.trim() ? req.body.actorId.trim() : 'ops-admin';
+    const actorRole = typeof req.body?.actorRole === 'string' && req.body.actorRole.trim() ? req.body.actorRole.trim() : 'ADMIN';
+
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort('client disconnected');
+    };
+    res.on('close', onClose);
+
+    try {
+      const executeReplay = () =>
+        versionedEventReplay.replay({
+          actor: { id: actorId, role: actorRole },
+          targetVersion: req.body?.targetVersion,
+          dryRun,
+          fromSequence: req.body?.fromSequence,
+          toSequence: req.body?.toSequence,
+          batchSize: req.body?.batchSize,
+          resumeFromCheckpointId: req.body?.resumeFromCheckpointId,
+          allowTruncated: req.body?.allowTruncated === true,
+          signal: controller.signal,
+        });
+
+      const capHeader = req.header('x-capability-token');
+      let report;
+      if (!dryRun && capabilities && capHeader !== undefined) {
+        let refusedReport: Awaited<ReturnType<typeof executeReplay>> | null = null;
+        try {
+          report = await capabilities.use(
+            capHeader,
+            { action: 'ops.event_replay.apply', target: 'versioned_events' },
+            async () => {
+              const resReport = await executeReplay();
+              // Release the capability reservation if apply was refused so operators can retry after fixing drift.
+              if (resReport.outcome === 'refused') {
+                refusedReport = resReport;
+                throw new Error('__REPLAY_REFUSED__');
+              }
+              return resReport;
+            }
+          );
+        } catch (capErr) {
+          if (refusedReport) {
+            report = refusedReport;
+          } else {
+            throw capErr;
+          }
+        }
+      } else {
+        report = await executeReplay();
+      }
+
+      if (report.outcome === 'refused') {
+        return res.status(409).json({
+          ...apiFailure(`Versioned event replay refused: ${report.reasons.join('; ')}`, {
+            code: 'REPLAY_REFUSED',
+            correlationId: req.correlationId,
+          }),
+          data: report,
+        });
+      }
+
+      if (report.outcome === 'applied') {
+        auditStore.recordEvent({
+          action: 'MAINTAINER_ACTION',
+          actor: { type: 'maintainer', id: actorId },
+          scope: { entityType: 'system', entityId: 'versioned_events' },
+          reason: `Versioned event replay applied at schema v${report.targetVersion}`,
+          metadata: {
+            replayId: report.replayId,
+            targetVersion: report.targetVersion,
+            previousVersion: report.previousVersion,
+            events: report.events.total,
+            stateDigest: report.stateDigest,
+          },
+          correlationId: req.correlationId,
+        });
+      }
+
+      res.json({ success: true, data: report, correlationId: req.correlationId });
+    } catch (err) {
+      if (
+        err instanceof VersionedReplayAuthorizationError ||
+        err instanceof VersionedReplayValidationError ||
+        err instanceof VersionedReplayInProgressError ||
+        err instanceof CapabilityError
+      ) {
+        return fail(res, req, err.httpStatus, err.code, err.message);
+      }
+      if (err instanceof OperationCancelledError) {
+        if (res.destroyed) return;
+        return fail(res, req, 499, err.code, err.message);
+      }
+      next(err);
+    } finally {
+      res.off('close', onClose);
+    }
+  });
+
+  router.post('/ops/events/replay/rollback', admin, (req, res, next) => {
+    const actorId = typeof req.body?.actorId === 'string' && req.body.actorId.trim() ? req.body.actorId.trim() : 'ops-admin';
+    const actorRole = typeof req.body?.actorRole === 'string' && req.body.actorRole.trim() ? req.body.actorRole.trim() : 'ADMIN';
+    try {
+      const result = versionedEventReplay.rollback({ id: actorId, role: actorRole });
+      auditStore.recordEvent({
+        action: 'MAINTAINER_ACTION',
+        actor: { type: 'maintainer', id: actorId },
+        scope: { entityType: 'system', entityId: 'versioned_events' },
+        reason: 'Versioned event replay rolled back',
+        metadata: result,
+        correlationId: req.correlationId,
+      });
+      res.json({ success: true, data: result, correlationId: req.correlationId });
+    } catch (err) {
+      if (
+        err instanceof VersionedReplayAuthorizationError ||
+        err instanceof VersionedReplayNothingToRollBackError
+      ) {
+        return fail(res, req, err.httpStatus, err.code, err.message);
+      }
+      next(err);
     }
   });
 

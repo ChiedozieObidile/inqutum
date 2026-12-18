@@ -43,7 +43,8 @@
     "repair:orphans": "tsx scripts/orphan-repair.ts",
     "errors:catalog": "tsx scripts/generate-error-catalog.ts",
     "typecheck": "tsc --noEmit",
-    "ops:repair": "tsx src/ops/repair-cli.ts"
+    "ops:repair": "tsx src/ops/repair-cli.ts",
+    "events:replay": "tsx scripts/event-replay.ts"
   },
   "engines": {
     "node": ">=18"

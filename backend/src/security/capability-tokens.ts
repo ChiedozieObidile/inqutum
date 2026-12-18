@@ -39,6 +39,8 @@ export interface SensitiveActionSpec {
   description: string;
   defaultTtlMs: number;
   maxTtlMs: number;
+  /** Maximum uses permitted for one grant (default 1 = strict single-use). */
+  maxUses?: number;
 }
 
 export const SENSITIVE_ACTIONS = {
@@ -46,11 +48,25 @@ export const SENSITIVE_ACTIONS = {
     description: 'Set or clear a runtime feature-flag override (target: flag name)',
     defaultTtlMs: 5 * 60_000,
     maxTtlMs: 15 * 60_000,
+    maxUses: 1,
   },
   'config.feature_flag.rollout': {
     description: 'Ramp a feature rollout or clear its kill switch (target: flag name). Emergency disable needs no capability.',
     defaultTtlMs: 5 * 60_000,
     maxTtlMs: 15 * 60_000,
+    maxUses: 1,
+  },
+  'ops.event_replay.apply': {
+    description: 'Apply a versioned event replay or rollback against a live projection (target: projection name)',
+    defaultTtlMs: 5 * 60_000,
+    maxTtlMs: 15 * 60_000,
+    maxUses: 1,
+  },
+  'ops.operation.cancel': {
+    description: 'Cancel a long-running operational task and trigger cleanup (target: operation id or *)',
+    defaultTtlMs: 5 * 60_000,
+    maxTtlMs: 15 * 60_000,
+    maxUses: 5,
   },
 } as const satisfies Record<string, SensitiveActionSpec>;
 
@@ -65,7 +81,7 @@ const actionSpec = (action: unknown): SensitiveActionSpec | undefined =>
 export interface CapabilityClaims {
   typ: 'qcap';
   v: 1;
-  /** Single-use identifier. Safe to log and audit; the token itself is not. */
+  /** Single-use or bounded-use identifier. Safe to log and audit; the token itself is not. */
   id: string;
   action: SensitiveAction;
   target: string;
@@ -73,7 +89,11 @@ export interface CapabilityClaims {
   subject: string;
   /** Epoch milliseconds. */
   iat: number;
+  /** Optional activation timestamp in epoch ms (RFC 8725 nbf / Stellar timebounds minTime). */
+  nbf?: number;
   exp: number;
+  /** Optional bounded use count (>1 for multi-use grants; omitted means 1). */
+  maxUses?: number;
 }
 
 export interface CapabilityScope {
@@ -87,10 +107,12 @@ export type CapabilityErrorCode =
   | 'CAPABILITY_REQUIRED'
   | 'CAPABILITY_MALFORMED'
   | 'CAPABILITY_INVALID'
+  | 'CAPABILITY_NOT_YET_VALID'
   | 'CAPABILITY_EXPIRED'
   | 'CAPABILITY_SCOPE_MISMATCH'
   | 'CAPABILITY_IN_USE'
   | 'CAPABILITY_ALREADY_USED'
+  | 'CAPABILITY_EXHAUSTED'
   | 'CAPABILITY_LEDGER_FULL'
   | 'CAPABILITY_REVOKED'
   | 'CAPABILITY_SUBJECT_REVOKED';
@@ -101,10 +123,12 @@ const HTTP_STATUS: Record<CapabilityErrorCode, number> = {
   CAPABILITY_REQUIRED: 401,
   CAPABILITY_MALFORMED: 401,
   CAPABILITY_INVALID: 401,
+  CAPABILITY_NOT_YET_VALID: 401,
   CAPABILITY_EXPIRED: 401,
   CAPABILITY_SCOPE_MISMATCH: 403,
   CAPABILITY_IN_USE: 409,
   CAPABILITY_ALREADY_USED: 409,
+  CAPABILITY_EXHAUSTED: 409,
   CAPABILITY_LEDGER_FULL: 503,
   CAPABILITY_REVOKED: 401,
   CAPABILITY_SUBJECT_REVOKED: 401,
@@ -137,7 +161,41 @@ export interface CapabilityServiceOptions {
   ledgerCapacity?: number;
 }
 
-type LedgerEntry = { state: 'reserved' | 'used'; exp: number };
+type LedgerEntry = {
+  state: 'reserved' | 'used' | 'exhausted';
+  exp: number;
+  usedCount: number;
+  maxUses: number;
+};
+
+export type CapabilityGrantStatus =
+  | 'active'
+  | 'not_yet_valid'
+  | 'expired'
+  | 'revoked'
+  | 'in_use'
+  | 'exhausted';
+
+export interface CapabilityGrantInspection {
+  id: string;
+  action: SensitiveAction;
+  target: string;
+  subject: string;
+  status: CapabilityGrantStatus;
+  issuedAt: string;
+  notBefore: string | null;
+  expiresAt: string;
+  usedCount: number;
+  maxUses: number;
+  remainingUses: number;
+}
+
+export interface CapabilityServiceStats {
+  ledgerSize: number;
+  ledgerCapacity: number;
+  revokedCapabilities: number;
+  revokedSubjects: number;
+}
 
 export class CapabilityTokenService {
   private readonly ledger = new Map<string, LedgerEntry>();
@@ -161,7 +219,16 @@ export class CapabilityTokenService {
   }
 
   /** O(1). Nothing is stored until the capability is used. */
-  issue(input: { action: string; target: string; subject: string; ttlMs?: number }): { token: string; claims: CapabilityClaims } {
+  issue(input: {
+    action: string;
+    target: string;
+    subject: string;
+    ttlMs?: number;
+    /** Optional delay (ms) from issuance before the grant becomes active (RFC 8725 nbf / Stellar minTime). */
+    notBeforeOffsetMs?: number;
+    /** Optional bounded use count (defaults to 1; capped by action spec). */
+    maxUses?: number;
+  }): { token: string; claims: CapabilityClaims } {
     const spec = actionSpec(input.action);
     if (!spec) {
       throw new CapabilityError('UNKNOWN_CAPABILITY_ACTION', `Unknown sensitive action "${input.action}". Use one of: ${Object.keys(SENSITIVE_ACTIONS).join(', ')}`);
@@ -178,6 +245,15 @@ export class CapabilityTokenService {
     if (!Number.isInteger(ttlMs) || ttlMs < MIN_TTL_MS || ttlMs > spec.maxTtlMs) {
       throw new CapabilityError('CAPABILITY_REQUEST_INVALID', `ttl must be between ${MIN_TTL_MS / 1000} and ${spec.maxTtlMs / 1000} seconds`);
     }
+    const notBeforeOffsetMs = input.notBeforeOffsetMs ?? 0;
+    if (!Number.isInteger(notBeforeOffsetMs) || notBeforeOffsetMs < 0 || notBeforeOffsetMs >= ttlMs) {
+      throw new CapabilityError('CAPABILITY_REQUEST_INVALID', 'notBeforeOffsetMs must be a non-negative integer strictly less than ttlMs');
+    }
+    const specMaxUses = spec.maxUses ?? 1;
+    const maxUses = input.maxUses ?? 1;
+    if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > specMaxUses) {
+      throw new CapabilityError('CAPABILITY_REQUEST_INVALID', `maxUses for ${input.action} must be an integer between 1 and ${specMaxUses}`);
+    }
 
     const iat = this.now().getTime();
     const claims: CapabilityClaims = {
@@ -188,23 +264,27 @@ export class CapabilityTokenService {
       target,
       subject,
       iat,
+      ...(notBeforeOffsetMs > 0 ? { nbf: iat + notBeforeOffsetMs } : {}),
       exp: iat + ttlMs,
+      ...(maxUses > 1 ? { maxUses } : {}),
     };
     const body = `${PREFIX}.${Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url')}`;
     return { token: `${body}.${this.sign(body)}`, claims };
   }
 
   /**
-   * Stateless checks, in a fixed order so every caller reports the same first
-   * failure: presence -> shape -> signature -> claims -> expiry -> scope.
+   * Authenticates token shape, signature, and claim structure without evaluating
+   * expiry/scope. Used by verify() and inspectGrant() so unauthenticated bytes
+   * never reach JSON.parse. O(L) in token length (L <= 1024).
    */
-  verify(token: unknown, scope: CapabilityScope): CapabilityClaims {
+  private authenticateToken(token: unknown): CapabilityClaims {
     if (typeof token !== 'string' || token.trim() === '') {
       throw new CapabilityError('CAPABILITY_REQUIRED', 'This action requires a capability token in the X-Capability-Token header');
     }
-    const parts = token.trim().split('.');
+    const trimmed = token.trim();
+    const parts = trimmed.split('.');
     if (
-      token.length > MAX_TOKEN_LENGTH ||
+      trimmed.length > MAX_TOKEN_LENGTH ||
       parts.length !== 4 ||
       `${parts[0]}.${parts[1]}` !== PREFIX ||
       !BASE64URL.test(parts[2]) ||
@@ -224,6 +304,19 @@ export class CapabilityTokenService {
     if (!claims || claims.iat - now > CLOCK_SKEW_MS) {
       throw new CapabilityError('CAPABILITY_INVALID', 'Capability token claims are invalid');
     }
+    return claims;
+  }
+
+  /**
+   * Stateless + revocation checks, in a fixed order so every caller reports the
+   * same first failure: presence -> shape -> signature -> claims -> nbf -> exp -> scope -> revocation.
+   */
+  verify(token: unknown, scope: CapabilityScope): CapabilityClaims {
+    const claims = this.authenticateToken(token);
+    const now = this.now().getTime();
+    if (claims.nbf !== undefined && now < claims.nbf) {
+      throw new CapabilityError('CAPABILITY_NOT_YET_VALID', 'Capability grant is not active yet; retry after its activation time');
+    }
     if (now >= claims.exp) {
       throw new CapabilityError('CAPABILITY_EXPIRED', 'Capability token has expired; issue a new one');
     }
@@ -241,13 +334,71 @@ export class CapabilityTokenService {
     return claims;
   }
 
+  /**
+   * Non-mutating, secret-free inspection of an authenticated capability grant.
+   * O(L + R) worst-case when pruning revocations, O(L) steady-state.
+   */
+  inspectGrant(token: unknown): CapabilityGrantInspection {
+    const claims = this.authenticateToken(token);
+    const now = this.now().getTime();
+    this.pruneRevocations(now);
+
+    const maxUses = claims.maxUses ?? 1;
+    const entry = this.ledger.get(claims.id);
+    const usedCount = entry?.usedCount ?? 0;
+    const subjectRev = this.revokedSubjects.get(claims.subject);
+
+    let status: CapabilityGrantStatus = 'active';
+    if (this.revokedIds.has(claims.id) || (subjectRev !== undefined && claims.iat <= subjectRev.cutoff)) {
+      status = 'revoked';
+    } else if (now >= claims.exp) {
+      status = 'expired';
+    } else if (claims.nbf !== undefined && now < claims.nbf) {
+      status = 'not_yet_valid';
+    } else if (entry?.state === 'reserved') {
+      status = 'in_use';
+    } else if (entry?.state === 'exhausted' || usedCount >= maxUses) {
+      status = 'exhausted';
+    }
+
+    return {
+      id: claims.id,
+      action: claims.action,
+      target: claims.target,
+      subject: claims.subject,
+      status,
+      issuedAt: new Date(claims.iat).toISOString(),
+      notBefore: claims.nbf !== undefined ? new Date(claims.nbf).toISOString() : null,
+      expiresAt: new Date(claims.exp).toISOString(),
+      usedCount,
+      maxUses,
+      remainingUses: status === 'active' || status === 'not_yet_valid' ? Math.max(0, maxUses - usedCount) : 0,
+    };
+  }
+
   /** Revoke one already-authenticated capability after a security event. */
   revokeCapability(claims: CapabilityClaims): boolean {
     if (!claims?.id || !Number.isSafeInteger(claims.exp) || claims.exp <= this.now().getTime()) return false;
-    this.pruneRevocations(this.now().getTime());
-    const existed = this.revokedIds.has(claims.id);
-    this.revokedIds.set(claims.id, claims.exp);
-    this.ledger.delete(claims.id);
+    return this.revokeById(claims.id, claims.exp);
+  }
+
+  /**
+   * Revoke a grant by its capabilityId and expiry timestamp (e.g., from audit logs)
+   * without requiring the raw bearer token. Fail-closed; bounded until expiry.
+   */
+  revokeById(capabilityId: string, expiresAtMs: number): boolean {
+    const id = String(capabilityId ?? '').trim();
+    if (!id || id.length > MAX_FIELD_LENGTH || !Number.isSafeInteger(expiresAtMs)) {
+      throw new CapabilityError('CAPABILITY_REQUEST_INVALID', 'capabilityId and numeric expiresAtMs are required');
+    }
+    const now = this.now().getTime();
+    if (expiresAtMs <= now) return false;
+    this.pruneRevocations(now);
+    const maxTtl = Math.max(...Object.values(SENSITIVE_ACTIONS).map((spec) => spec.maxTtlMs));
+    const boundedExp = Math.min(expiresAtMs, now + maxTtl + CLOCK_SKEW_MS);
+    const existed = this.revokedIds.has(id);
+    this.revokedIds.set(id, boundedExp);
+    this.ledger.delete(id);
     return !existed;
   }
 
@@ -266,6 +417,41 @@ export class CapabilityTokenService {
     return true;
   }
 
+  /** Explicitly sweeps expired entries from both ledger and revocation maps. O(L + R). */
+  pruneExpired(): number {
+    const now = this.now().getTime();
+    let removed = 0;
+    for (const [id, entry] of this.ledger) {
+      if (entry.exp <= now) {
+        this.ledger.delete(id);
+        removed += 1;
+      }
+    }
+    for (const [id, exp] of this.revokedIds) {
+      if (exp <= now) {
+        this.revokedIds.delete(id);
+        removed += 1;
+      }
+    }
+    for (const [subject, revocation] of this.revokedSubjects) {
+      if (revocation.expiresAt <= now) {
+        this.revokedSubjects.delete(subject);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /** Bounded memory observability snapshot. O(1). */
+  getStats(): CapabilityServiceStats {
+    return {
+      ledgerSize: this.ledger.size,
+      ledgerCapacity: this.capacity,
+      revokedCapabilities: this.revokedIds.size,
+      revokedSubjects: this.revokedSubjects.size,
+    };
+  }
+
   private pruneRevocations(now: number): void {
     for (const [id, exp] of this.revokedIds) if (exp <= now) this.revokedIds.delete(id);
     for (const [subject, revocation] of this.revokedSubjects) {
@@ -277,30 +463,53 @@ export class CapabilityTokenService {
    * Verify, reserve, run, then commit on success or release on failure.
    * The reservation is taken synchronously, so two concurrent calls with the
    * same capability cannot both reach `action`.
+   *
+   * Bounded multi-use grants increment `usedCount` only on success; failures
+   * restore the prior count so safe retries never burn a use.
    */
   async use<T>(token: unknown, scope: CapabilityScope, action: (claims: CapabilityClaims) => T | Promise<T>): Promise<T> {
     const claims = this.verify(token, scope);
-    this.reserve(claims);
+    const previousUsedCount = this.reserve(claims);
+    const maxUses = claims.maxUses ?? 1;
     try {
       const result = await action(claims);
-      this.ledger.set(claims.id, { state: 'used', exp: claims.exp });
+      const nextUsedCount = previousUsedCount + 1;
+      this.ledger.set(claims.id, {
+        state: nextUsedCount >= maxUses ? 'exhausted' : 'used',
+        exp: claims.exp,
+        usedCount: nextUsedCount,
+        maxUses,
+      });
       return result;
     } catch (err) {
-      this.ledger.delete(claims.id);
+      if (previousUsedCount === 0) {
+        this.ledger.delete(claims.id);
+      } else {
+        this.ledger.set(claims.id, {
+          state: 'used',
+          exp: claims.exp,
+          usedCount: previousUsedCount,
+          maxUses,
+        });
+      }
       throw err;
     }
   }
 
   /** Amortised O(1): the O(capacity) sweep runs only when the ledger is full. */
-  private reserve(claims: CapabilityClaims): void {
+  private reserve(claims: CapabilityClaims): number {
+    const maxUses = claims.maxUses ?? 1;
     const entry = this.ledger.get(claims.id);
-    if (entry?.state === 'used') {
-      throw new CapabilityError('CAPABILITY_ALREADY_USED', 'Capability was already used; issue a new one');
+    if (entry?.state === 'exhausted' || (entry && entry.usedCount >= maxUses)) {
+      if (maxUses === 1) {
+        throw new CapabilityError('CAPABILITY_ALREADY_USED', 'Capability was already used; issue a new one');
+      }
+      throw new CapabilityError('CAPABILITY_EXHAUSTED', `Capability grant exhausted all ${maxUses} uses; issue a new one`);
     }
     if (entry?.state === 'reserved') {
       throw new CapabilityError('CAPABILITY_IN_USE', 'Capability is being used by another request; retry when it completes');
     }
-    if (this.ledger.size >= this.capacity) {
+    if (!entry && this.ledger.size >= this.capacity) {
       const now = this.now().getTime();
       for (const [id, e] of this.ledger) {
         if (e.exp <= now) this.ledger.delete(id);
@@ -309,7 +518,9 @@ export class CapabilityTokenService {
         throw new CapabilityError('CAPABILITY_LEDGER_FULL', 'Too many live capabilities; retry after the oldest expire');
       }
     }
-    this.ledger.set(claims.id, { state: 'reserved', exp: claims.exp });
+    const previousUsedCount = entry?.usedCount ?? 0;
+    this.ledger.set(claims.id, { state: 'reserved', exp: claims.exp, usedCount: previousUsedCount, maxUses });
+    return previousUsedCount;
   }
 }
 
@@ -322,6 +533,13 @@ function parseClaims(encoded: string): CapabilityClaims | null {
     return null;
   }
   const spec = actionSpec(raw?.action);
+  const specMaxUses = spec?.maxUses ?? 1;
+  const nbfValid =
+    raw?.nbf === undefined ||
+    (Number.isSafeInteger(raw.nbf) && raw.nbf >= raw.iat && raw.nbf < raw.exp);
+  const maxUsesValid =
+    raw?.maxUses === undefined ||
+    (Number.isSafeInteger(raw.maxUses) && raw.maxUses >= 1 && raw.maxUses <= specMaxUses);
   const valid =
     raw?.typ === 'qcap' &&
     raw.v === 1 &&
@@ -332,7 +550,9 @@ function parseClaims(encoded: string): CapabilityClaims | null {
     Number.isSafeInteger(raw.exp) &&
     spec !== undefined &&
     raw.exp > raw.iat &&
-    raw.exp - raw.iat <= spec.maxTtlMs;
+    raw.exp - raw.iat <= spec.maxTtlMs &&
+    nbfValid &&
+    maxUsesValid;
   return valid ? (raw as CapabilityClaims) : null;
 }
 
