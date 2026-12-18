@@ -67,4 +67,10 @@ describe('notification deduplication scope', () => {
     assert.equal(store.insert(notification()).created, true);
     assert.equal(store.insert(notification({ id: 'n-2', dedupKey: 'inv-1:invoice.expired' })).created, true);
   });
+
+  it('does not collide when recipient and dedup-key boundaries contain separators', () => {
+    const store = new MemoryNotificationStore();
+    assert.equal(store.insert(notification({ recipient: 'wallet:one', dedupKey: 'event' })).created, true);
+    assert.equal(store.insert(notification({ id: 'n-2', recipient: 'wallet', dedupKey: 'one:event' })).created, true);
+  });
 });
