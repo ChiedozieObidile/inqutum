@@ -341,9 +341,7 @@ export const DOMAIN_ERROR_TAXONOMY: Record<string, DomainErrorDefinition> = {
       'List your invoices from the dashboard to confirm it still exists.',
     ],
   },
-  INVOICE_CANNOT_CANCEL: {
-    code: 'INVOICE_CANNOT_CANCEL',
-    category: 'LIFECYCLE',
+  INVOICE_CANNOT_CANCEL: {    code: 'INVOICE_CANNOT_CANCEL',    category: 'LIFECYCLE',
     httpStatus: 400,
     retryable: false,
     userSafeMessage: 'Only pending invoices can be cancelled',
@@ -351,6 +349,42 @@ export const DOMAIN_ERROR_TAXONOMY: Record<string, DomainErrorDefinition> = {
     remediation: [
       'Refresh the invoice to confirm its current status.',
       'Take no further action if it is PAID or EXPIRED; only PENDING invoices can be cancelled.',
+    ],
+  },
+  IMMUTABLE_FIELD_CONFLICT: {
+    code: 'IMMUTABLE_FIELD_CONFLICT',
+    category: 'VALIDATION',
+    httpStatus: 400,
+    retryable: false,
+    userSafeMessage: 'Financial and settlement fields cannot be edited',
+    recoveryAction: 'Remove amount, asset, memo or payment fields from the edit and retry.',
+    remediation: [
+      'Remove immutable settlement fields (amount, asset, memo, payment hash) from the request.',
+      'Resubmit editing only descriptive fields such as description or customer details.',
+    ],
+  },
+  TERMINAL_STATUS_CONFLICT: {
+    code: 'TERMINAL_STATUS_CONFLICT',
+    category: 'LIFECYCLE',
+    httpStatus: 409,
+    retryable: false,
+    userSafeMessage: 'This invoice can no longer be edited',
+    recoveryAction: 'Paid, cancelled or expired invoices are read-only; create a new invoice instead.',
+    remediation: [
+      'Refresh the invoice to confirm its current status.',
+      'Create a new invoice for any further changes instead of editing a settled one.',
+    ],
+  },
+  UNAUTHORIZED_EDIT: {
+    code: 'UNAUTHORIZED_EDIT',
+    category: 'AUTHORIZATION',
+    httpStatus: 403,
+    retryable: false,
+    userSafeMessage: 'You are not allowed to edit this invoice',
+    recoveryAction: 'Only the invoice seller can apply edits.',
+    remediation: [
+      'Connect the wallet that created the invoice.',
+      'Retry the edit from the seller account that owns the invoice.',
     ],
   },
   CORS_ORIGIN_DENIED: {

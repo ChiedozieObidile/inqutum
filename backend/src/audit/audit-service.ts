@@ -15,6 +15,7 @@ import { eventLedger, type EventLedger } from './event-ledger';
 
 export type AuditAction =
   | 'INVOICE_CREATED'
+  | 'INVOICE_UPDATED'
   | 'INVOICE_CANCELLED'
   | 'PAYMENT_VERIFIED'
   | 'PAYMENT_SIMULATED'

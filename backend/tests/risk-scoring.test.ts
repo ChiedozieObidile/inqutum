@@ -1,165 +1,170 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ApprovalError, MaintainerApprovalService } from '../src/ops/maintainer-approval';
-import { RiskScorer, riskLevelFor, RISK_POLICY_VERSION } from '../src/ops/risk-scoring';
+import {
+  RISK_WEIGHTS,
+  riskLevelFor,
+  scoreInvoiceRisk,
+} from '../src/ops/risk-scoring';
+import { loadInvoiceRisk } from '../src/routes/risk.routes';
+import type { StoredInvoice } from '../src/storage/invoice-storage';
 
-const SECRET = 'test-secret-0123456789abcdef';
-const REASON = 'Customer requested cancellation via support ticket #42';
-const WINDOW_MS = 10 * 60_000;
+const NOW = new Date('2026-06-01T12:00:00.000Z');
+const SELLER = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN';
+const OTHER = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
+const ISSUER = 'GDUKMGUGDZQK6YHYA5Z6AY2G4XDSZPSZ3SW5UN3ARVMO6QSRDWP5YLEX';
 
-function setup() {
-  const clock = { t: new Date('2026-10-17T12:00:00.000Z').getTime() };
-  const svc = new MaintainerApprovalService({ secret: SECRET, now: () => new Date(clock.t) });
-  return { svc, clock };
+function invoice(overrides: Partial<StoredInvoice> = {}): StoredInvoice {
+  return {
+    id: 'inv-1',
+    sellerPublicKey: SELLER,
+    amount: 100,
+    assetCode: 'XLM',
+    memo: 'INV-1',
+    status: 'PENDING',
+    createdAt: new Date(NOW.getTime() - 60 * 60 * 1000),
+    expiresAt: new Date(NOW.getTime() + 6 * 60 * 60 * 1000),
+    ...overrides,
+  };
 }
 
-async function rejects(p: Promise<unknown> | (() => unknown), code: string): Promise<ApprovalError> {
-  try {
-    await (typeof p === 'function' ? p() : p);
-  } catch (err) {
-    assert.ok(err instanceof ApprovalError, String(err));
-    assert.equal(err.code, code);
-    return err;
-  }
-  assert.fail(`expected ${code}`);
+function signalIds(a: ReturnType<typeof scoreInvoiceRisk>) {
+  return a.signals.map((s) => s.id);
 }
 
-describe('risk scoring for high-impact actions (#312)', () => {
-  it('maps scores onto levels at the documented boundaries', () => {
-    assert.equal(riskLevelFor(0), 'low');
-    assert.equal(riskLevelFor(29), 'low');
-    assert.equal(riskLevelFor(30), 'elevated');
-    assert.equal(riskLevelFor(49), 'elevated');
-    assert.equal(riskLevelFor(50), 'high');
-    assert.equal(riskLevelFor(79), 'high');
-    assert.equal(riskLevelFor(80), 'critical');
-    assert.equal(riskLevelFor(100), 'critical');
+describe('scoreInvoiceRisk', () => {
+  it('scores a clean recent invoice as low with no signals', () => {
+    const a = scoreInvoiceRisk(invoice(), { now: NOW });
+    assert.equal(a.score, 0);
+    assert.equal(a.level, 'low');
+    assert.deepEqual(a.signals, []);
+    assert.equal(a.evaluatedAt, NOW.toISOString());
   });
 
-  it('normal path: a first intent is low risk and explains its only factor', () => {
-    const { svc } = setup();
-    const single = svc.requestIntent({ action: 'job.requeue_dead', target: 'job-1', reason: REASON, requestedBy: 'alice' });
-    assert.equal(single.risk?.policyVersion, RISK_POLICY_VERSION);
-    assert.equal(single.risk?.score, 10);
-    assert.equal(single.risk?.level, 'low');
-    assert.equal(single.risk?.requiresSecondApprover, false);
-    assert.deepEqual(single.risk?.factors.map((f) => f.code), ['ACTION_BASELINE']);
-    assert.match(single.risk!.factors[0].detail, /single-approver/);
-
-    const twoPerson = svc.requestIntent({ action: 'invoice.cancel', target: 'inv-1', reason: REASON, requestedBy: 'carol' });
-    assert.equal(twoPerson.risk?.score, 25);
-    assert.match(twoPerson.risk!.factors[0].detail, /two-person/);
+  it('adds high_value at the threshold, not below it', () => {
+    assert.deepEqual(signalIds(scoreInvoiceRisk(invoice({ amount: 9_999.99 }), { now: NOW })), []);
+    const a = scoreInvoiceRisk(invoice({ amount: 10_000 }), { now: NOW });
+    assert.deepEqual(signalIds(a), ['high_value']);
+    assert.equal(a.score, RISK_WEIGHTS.high_value);
+    assert.match(a.signals[0].reason, /high-value threshold/);
   });
 
-  it('authorization path: high velocity forces a second approver on a single-approver action', async () => {
-    const { svc } = setup();
-    svc.registerExecutor('job.requeue_dead', async () => 'ok');
-    for (let i = 0; i < 9; i++) {
-      svc.requestIntent({ action: 'job.requeue_dead', target: `job-${i}`, reason: REASON, requestedBy: 'alice' });
-    }
-    const intent = svc.requestIntent({ action: 'job.requeue_dead', target: 'job-9', reason: REASON, requestedBy: 'alice' });
-    assert.equal(intent.risk?.level, 'high');
-    assert.equal(intent.risk?.score, 50);
-    const velocity = intent.risk!.factors.find((f) => f.code === 'REQUESTER_VELOCITY');
-    assert.deepEqual({ observed: velocity?.observed, allowance: velocity?.allowance, weight: velocity?.weight }, { observed: 9, allowance: 5, weight: 40 });
-
-    const input = { executedBy: 'alice', confirmation: intent.confirmationPhrase };
-    await rejects(svc.execute(intent.id, input), 'APPROVAL_REQUIRED');
-    await rejects(() => svc.approve(intent.id, 'alice'), 'SELF_APPROVAL');
-    svc.approve(intent.id, 'bob');
-    const receipt = await svc.execute(intent.id, input);
-    assert.equal(receipt.outcome, 'succeeded');
-    assert.equal(receipt.risk?.level, 'high');
-    assert.equal(svc.verifyReceipt(receipt), true);
-  });
-
-  it('failure path: combined signals block the intent with a signed, reviewable receipt', async () => {
-    const { svc } = setup();
-    const levels: string[] = [];
-    for (let i = 0; i < 3; i++) {
-      const intent = svc.requestIntent({ action: 'invoice.cancel', target: 'inv-1', reason: REASON, requestedBy: 'alice' });
-      levels.push(intent.risk!.level);
-      svc.reject(intent.id, 'bob', 'no supporting evidence');
-    }
-    assert.deepEqual(levels, ['low', 'elevated', 'high']);
-
-    const err = await rejects(
-      () => svc.requestIntent({ action: 'invoice.cancel', target: 'inv-1', reason: REASON, requestedBy: 'alice' }),
-      'RISK_BLOCKED'
+  it('flags an unpaid invoice that expires within 60 minutes', () => {
+    const a = scoreInvoiceRisk(
+      invoice({ expiresAt: new Date(NOW.getTime() + 30 * 60 * 1000) }),
+      { now: NOW },
     );
-    assert.equal(err.httpStatus, 403);
-    assert.match(err.message, /TARGET_REPETITION/);
-    assert.match(err.message, /RECENT_FAILURES/);
-
-    const refused = svc.listIntents({ status: 'rejected' }).find((i) => i.risk?.blocked);
-    assert.ok(refused, 'refused intent stays reviewable');
-    assert.equal(refused.risk?.score, 85);
-    const [receipt] = svc.listReceipts({ intentId: refused.id });
-    assert.equal(receipt.outcome, 'rejected');
-    assert.equal(receipt.risk?.level, 'critical');
-    assert.match(receipt.error ?? '', /risk policy risk-v1/);
-    assert.equal(svc.verifyReceiptChain(), -1);
-    await rejects(() => svc.approve(refused.id, 'bob'), 'INVALID_STATE');
+    assert.deepEqual(signalIds(a), ['unpaid_near_expiry']);
   });
 
-  it('retry path: a retry storm escalates, and the window cools down', async () => {
-    const { svc, clock } = setup();
-    svc.registerExecutor('job.requeue_dead', async () => {
-      throw new Error('job store unavailable');
-    });
-    const levels: string[] = [];
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const intent = svc.requestIntent({ action: 'job.requeue_dead', target: 'job-7', reason: REASON, requestedBy: 'alice' });
-      levels.push(intent.risk!.level);
-      const receipt = await svc.execute(intent.id, { executedBy: 'alice', confirmation: intent.confirmationPhrase });
-      assert.equal(receipt.outcome, 'failed');
+  it('flags an unpaid invoice older than 24 hours as stale', () => {
+    const a = scoreInvoiceRisk(
+      invoice({ createdAt: new Date(NOW.getTime() - 25 * 60 * 60 * 1000) }),
+      { now: NOW },
+    );
+    assert.deepEqual(signalIds(a), ['stale_unpaid']);
+  });
+
+  it('does not apply time signals to paid, expired or cancelled invoices', () => {
+    for (const status of ['PAID', 'EXPIRED', 'CANCELLED'] as const) {
+      const a = scoreInvoiceRisk(
+        invoice({
+          status,
+          payerPublicKey: OTHER,
+          createdAt: new Date(NOW.getTime() - 48 * 60 * 60 * 1000),
+          expiresAt: new Date(NOW.getTime() - 1000),
+        }),
+        { now: NOW },
+      );
+      assert.ok(!signalIds(a).includes('stale_unpaid'), status);
+      assert.ok(!signalIds(a).includes('unpaid_near_expiry'), status);
     }
-    assert.deepEqual(levels, ['low', 'low', 'elevated']);
-
-    const fourth = svc.requestIntent({ action: 'job.requeue_dead', target: 'job-7', reason: REASON, requestedBy: 'alice' });
-    assert.equal(fourth.risk?.level, 'high');
-    await rejects(svc.execute(fourth.id, { executedBy: 'alice', confirmation: fourth.confirmationPhrase }), 'APPROVAL_REQUIRED');
-
-    clock.t += WINDOW_MS + 1;
-    const cooled = svc.requestIntent({ action: 'job.requeue_dead', target: 'job-7', reason: REASON, requestedBy: 'alice' });
-    assert.equal(cooled.risk?.level, 'low');
-    assert.deepEqual(cooled.risk?.factors.map((f) => f.code), ['ACTION_BASELINE']);
   });
 
-  it('binds the assessment into the intent signature', async () => {
-    const { svc } = setup();
-    svc.registerExecutor('invoice.cancel', async () => 'ok');
-    const intent = svc.requestIntent({ action: 'invoice.cancel', target: 'inv-3', reason: REASON, requestedBy: 'alice' });
-    const internal = (svc as any).intents.get(intent.id);
-    internal.risk = { ...internal.risk, requiresSecondApprover: false, score: 0, level: 'low' };
-    await rejects(() => svc.approve(intent.id, 'bob'), 'INTENT_TAMPERED');
+  it('flags an invoice marked paid with no recorded payer', () => {
+    const a = scoreInvoiceRisk(invoice({ status: 'PAID' }), { now: NOW });
+    assert.deepEqual(signalIds(a), ['paid_without_payer']);
+    assert.equal(a.score, RISK_WEIGHTS.paid_without_payer);
   });
 
-  it('preserves the pre-scoring contract when scoring is disabled', async () => {
-    const svc = new MaintainerApprovalService({ secret: SECRET, risk: null });
-    svc.registerExecutor('job.requeue_dead', async () => 'ok');
-    let last;
-    for (let i = 0; i < 20; i++) {
-      last = svc.requestIntent({ action: 'job.requeue_dead', target: 'job-1', reason: REASON, requestedBy: 'alice' });
-    }
-    assert.equal(last!.risk, null);
-    const receipt = await svc.execute(last!.id, { executedBy: 'alice', confirmation: last!.confirmationPhrase });
-    assert.equal(receipt.outcome, 'succeeded');
-    assert.equal(receipt.risk, null);
+  it('flags a missing or blank memo, including whitespace-only memos', () => {
+    assert.deepEqual(signalIds(scoreInvoiceRisk(invoice({ memo: '' }), { now: NOW })), ['missing_memo']);
+    assert.deepEqual(signalIds(scoreInvoiceRisk(invoice({ memo: '   ' }), { now: NOW })), ['missing_memo']);
   });
 
-  it('keeps memory bounded per key and sweeps stale keys', () => {
-    const clock = { t: 0 };
-    const scorer = new RiskScorer({ now: () => new Date(clock.t), windowMs: 1_000, maxEventsPerKey: 3, sweepEvery: 4 });
-    for (let i = 0; i < 10; i++) scorer.recordIntent('alice', 'job-1');
-    const capped = scorer.assess({ action: 'job.requeue_dead', requiresSecondApprover: false, requestedBy: 'alice', target: 'job-1' });
-    assert.equal(capped.factors.find((f) => f.code === 'TARGET_REPETITION')?.observed, 3);
+  it('flags a non-native asset without an issuer, but not XLM', () => {
+    assert.deepEqual(
+      signalIds(scoreInvoiceRisk(invoice({ assetCode: 'USDC' }), { now: NOW })),
+      ['asset_without_issuer'],
+    );
+    assert.deepEqual(
+      signalIds(scoreInvoiceRisk(invoice({ assetCode: 'USDC', assetIssuer: ISSUER }), { now: NOW })),
+      [],
+    );
+  });
 
-    const fresh = new RiskScorer({ now: () => new Date(clock.t), windowMs: 1_000, sweepEvery: 4 });
-    for (const key of ['a', 'b', 'c']) fresh.recordIntent(key, `${key}-target`);
-    assert.equal(fresh.trackedKeys, 6);
-    clock.t = 2_000;
-    fresh.recordIntent('z', 'z-target');
-    assert.equal(fresh.trackedKeys, 2);
+  it('scales prior rejections and caps their contribution', () => {
+    const one = scoreInvoiceRisk(invoice(), { now: NOW, rejectionCount: 1 });
+    assert.equal(one.score, RISK_WEIGHTS.prior_rejection_each);
+    const many = scoreInvoiceRisk(invoice(), { now: NOW, rejectionCount: 10 });
+    assert.equal(many.score, RISK_WEIGHTS.prior_rejection_cap);
+  });
+
+  it('treats negative or fractional rejection counts safely', () => {
+    assert.equal(scoreInvoiceRisk(invoice(), { now: NOW, rejectionCount: -3 }).score, 0);
+    assert.equal(
+      scoreInvoiceRisk(invoice(), { now: NOW, rejectionCount: 1.9 }).score,
+      RISK_WEIGHTS.prior_rejection_each,
+    );
+  });
+
+  it('caps the total at 100 and keeps every signal explained', () => {
+    const a = scoreInvoiceRisk(
+      invoice({
+        amount: 50_000,
+        memo: '',
+        assetCode: 'USDC',
+        expiresAt: new Date(NOW.getTime() + 60_000),
+        createdAt: new Date(NOW.getTime() - 48 * 60 * 60 * 1000),
+      }),
+      { now: NOW, rejectionCount: 5 },
+    );
+    assert.equal(a.score, 100);
+    assert.equal(a.level, 'critical');
+    assert.ok(a.signals.every((s) => s.reason.length > 0 && s.points > 0));
+  });
+
+  it('is deterministic for the same input and time', () => {
+    const input = invoice({ amount: 12_000, memo: '' });
+    assert.deepEqual(scoreInvoiceRisk(input, { now: NOW }), scoreInvoiceRisk(input, { now: NOW }));
+  });
+
+  it('maps scores to levels at the documented floors', () => {
+    assert.equal(riskLevelFor(0), 'low');
+    assert.equal(riskLevelFor(24), 'low');
+    assert.equal(riskLevelFor(25), 'medium');
+    assert.equal(riskLevelFor(50), 'high');
+    assert.equal(riskLevelFor(75), 'critical');
+  });
+});
+
+describe('loadInvoiceRisk (route logic)', () => {
+  const storageWith = (record: StoredInvoice | null) => ({
+    getInvoiceById: async () => record,
+  });
+
+  it('returns the assessment for the seller who owns the invoice', async () => {
+    const a = await loadInvoiceRisk(storageWith(invoice({ memo: '' })), SELLER, 'inv-1', { now: NOW });
+    assert.ok(a);
+    assert.equal(a.score, RISK_WEIGHTS.missing_memo);
+  });
+
+  it('returns null for another wallet, indistinguishable from a missing invoice', async () => {
+    assert.equal(await loadInvoiceRisk(storageWith(invoice()), OTHER, 'inv-1', { now: NOW }), null);
+    assert.equal(await loadInvoiceRisk(storageWith(null), SELLER, 'missing', { now: NOW }), null);
+  });
+
+  it('propagates storage failures instead of hiding them', async () => {
+    const failing = { getInvoiceById: async () => { throw new Error('db down'); } };
+    await assert.rejects(loadInvoiceRisk(failing, SELLER, 'inv-1', { now: NOW }), /db down/);
   });
 });
