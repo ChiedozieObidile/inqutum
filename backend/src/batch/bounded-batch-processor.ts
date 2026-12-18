@@ -40,6 +40,10 @@ export interface BatchConfig {
   correlationId?: string;
   actorRole?: BatchActorRole;
   actorId?: string;
+  /** Cooperative cancellation signal checked before and between batches/items. */
+  signal?: AbortSignal;
+  /** Cleanup hook executed in LIFO order on completion, failure, or cancellation. */
+  onCleanup?: () => Promise<void> | void;
 }
 
 export interface BatchResult<T> {
@@ -64,7 +68,8 @@ export interface BatchCheckpoint {
   itemsProcessed: number;
   lastSuccessfulItemId?: string;
   lastFailedItemId?: string;
-  state: 'in_progress' | 'paused' | 'completed' | 'failed';
+  state: 'in_progress' | 'paused' | 'completed' | 'failed' | 'cancelled';
+  cancellationReason?: string;
 }
 
 export interface BatchProcessor {
@@ -95,6 +100,18 @@ export class BatchConfigError extends Error {
     this.name = 'BatchConfigError';
     this.code = 'BATCH_CONFIG_ERROR';
     this.httpStatus = 400;
+  }
+}
+
+export class BatchCancelledError extends Error {
+  readonly code: string;
+  readonly httpStatus: number;
+
+  constructor(readonly batchId: string, readonly reason = 'Batch operation was cancelled') {
+    super(`Batch ${batchId} cancelled: ${reason}`);
+    this.name = 'BatchCancelledError';
+    this.code = 'BATCH_CANCELLED';
+    this.httpStatus = 499;
   }
 }
 
@@ -131,8 +148,65 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
 
   private checkpoints: Map<string, BatchCheckpoint> = new Map();
   private activeProcessing: Set<string> = new Set();
+  private activeExecutions: Map<
+    string,
+    { controller: AbortController; cleanups: Array<() => Promise<void> | void> }
+  > = new Map();
 
   constructor() {}
+
+  private async executeCleanups(cleanups: Array<() => Promise<void> | void>): Promise<void> {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (!fn) continue;
+      try {
+        await fn();
+      } catch {
+        // Continue running remaining cleanups even if one fails.
+      }
+    }
+  }
+
+  /**
+   * Cancels an actively running batch operation, triggering its AbortSignal
+   * and executing registered LIFO cleanups.
+   */
+  async cancel(batchId: string, reason = 'Cancelled by operator'): Promise<boolean> {
+    const active = this.activeExecutions.get(batchId);
+    if (!active) return false;
+    if (!active.controller.signal.aborted) {
+      active.controller.abort(new BatchCancelledError(batchId, reason));
+    }
+    await this.executeCleanups(active.cleanups);
+    return true;
+  }
+
+  /** Returns the recorded checkpoint for a batch, if any. */
+  getCheckpoint(batchId: string): BatchCheckpoint | undefined {
+    const cp = this.checkpoints.get(batchId);
+    return cp ? { ...cp } : undefined;
+  }
+
+  private throwIfCancelled(batchId: string, signal: AbortSignal, itemsProcessed: number, lastSuccessfulItemId?: string): void {
+    if (!signal.aborted) return;
+    const reason =
+      signal.reason instanceof BatchCancelledError
+        ? signal.reason.reason
+        : signal.reason instanceof Error
+          ? signal.reason.message
+          : typeof signal.reason === 'string' && signal.reason.trim()
+            ? signal.reason
+            : 'Batch operation was cancelled';
+    this.checkpoints.set(batchId, {
+      batchId,
+      timestamp: new Date().toISOString(),
+      itemsProcessed,
+      lastSuccessfulItemId,
+      state: 'cancelled',
+      cancellationReason: reason,
+    });
+    throw new BatchCancelledError(batchId, reason);
+  }
 
   /**
    * Processes items in bounded batches with deterministic retry policy.
@@ -163,7 +237,25 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
     }
 
     const batchId = this.generateBatchId();
+    const controller = new AbortController();
+    const cleanups: Array<() => Promise<void> | void> = [];
+    if (config.onCleanup) cleanups.push(config.onCleanup);
+
+    const onExternalAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(config.signal?.reason);
+      }
+    };
+    if (config.signal) {
+      if (config.signal.aborted) {
+        await this.executeCleanups(cleanups);
+        this.throwIfCancelled(batchId, config.signal, 0);
+      }
+      config.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
     this.activeProcessing.add(batchId);
+    this.activeExecutions.set(batchId, { controller, cleanups });
 
     try {
       const succeeded: BatchItem<T>[] = [];
@@ -178,6 +270,7 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
 
       // Split items into memory-bounded batches
       for (let i = 0; i < items.length; i++) {
+        this.throwIfCancelled(batchId, controller.signal, itemsProcessed, succeeded[succeeded.length - 1]?.id);
         const item = items[i];
         const itemSize = estimateObjectSize(item);
 
@@ -197,7 +290,7 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
 
         // Start new batch if memory would be exceeded
         if (currentMemoryUsage + itemSize > maxMemoryBytes && currentBatchItems.length > 0) {
-          await this.processBatch(currentBatchItems, succeeded, failed, errors, maxRetries, initialBackoffMs, maxBackoffMs);
+          await this.processBatch(currentBatchItems, succeeded, failed, errors, maxRetries, initialBackoffMs, maxBackoffMs, controller.signal, batchId, itemsProcessed);
           itemsProcessed += currentBatchItems.length;
           this.recordCheckpoint(batchId, itemsProcessed, succeeded[succeeded.length - 1]?.id);
           currentBatchItems = [];
@@ -206,7 +299,7 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
 
         // Start new batch if size limit reached
         if (currentBatchItems.length >= maxBatchSize) {
-          await this.processBatch(currentBatchItems, succeeded, failed, errors, maxRetries, initialBackoffMs, maxBackoffMs);
+          await this.processBatch(currentBatchItems, succeeded, failed, errors, maxRetries, initialBackoffMs, maxBackoffMs, controller.signal, batchId, itemsProcessed);
           itemsProcessed += currentBatchItems.length;
           this.recordCheckpoint(batchId, itemsProcessed, succeeded[succeeded.length - 1]?.id);
           currentBatchItems = [];
@@ -223,9 +316,19 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
 
       // Process final batch
       if (currentBatchItems.length > 0) {
-        await this.processBatch(currentBatchItems, succeeded, failed, errors, maxRetries, initialBackoffMs, maxBackoffMs);
+        this.throwIfCancelled(batchId, controller.signal, itemsProcessed, succeeded[succeeded.length - 1]?.id);
+        await this.processBatch(currentBatchItems, succeeded, failed, errors, maxRetries, initialBackoffMs, maxBackoffMs, controller.signal, batchId, itemsProcessed);
         itemsProcessed += currentBatchItems.length;
       }
+
+      this.checkpoints.set(batchId, {
+        batchId,
+        timestamp: new Date().toISOString(),
+        itemsProcessed,
+        lastSuccessfulItemId: succeeded[succeeded.length - 1]?.id,
+        lastFailedItemId: failed[failed.length - 1]?.id,
+        state: failed.length > 0 ? 'failed' : 'completed',
+      });
 
       // Generate remediation steps for failures
       if (failed.length > 0) {
@@ -254,6 +357,11 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
 
       return result;
     } finally {
+      if (config.signal) {
+        config.signal.removeEventListener('abort', onExternalAbort);
+      }
+      await this.executeCleanups(cleanups);
+      this.activeExecutions.delete(batchId);
       this.activeProcessing.delete(batchId);
     }
   }
@@ -308,13 +416,23 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
     errors: Array<{ itemId: string; error: string }>,
     maxRetries: number,
     initialBackoffMs: number,
-    maxBackoffMs: number
+    maxBackoffMs: number,
+    signal?: AbortSignal,
+    batchId = '',
+    processedOffset = 0
   ): Promise<void> {
+    let batchProcessed = 0;
     for (const item of items) {
+      if (signal) {
+        this.throwIfCancelled(batchId, signal, processedOffset + batchProcessed, succeeded[succeeded.length - 1]?.id);
+      }
       let lastError: string | undefined;
       let retryCount = 0;
 
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (signal) {
+          this.throwIfCancelled(batchId, signal, processedOffset + batchProcessed, succeeded[succeeded.length - 1]?.id);
+        }
         try {
           item.status = 'processing';
           // Simulate processing (in real usage, this would call actual handlers)
@@ -322,6 +440,7 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
           item.status = 'success';
           item.processedAt = new Date().toISOString();
           succeeded.push(item);
+          batchProcessed += 1;
           break;
         } catch (err) {
           retryCount = attempt;
@@ -343,6 +462,7 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
         item.error = lastError;
         item.processedAt = new Date().toISOString();
         failed.push(item);
+        batchProcessed += 1;
         errors.push({
           itemId: item.id,
           error: lastError || 'Unknown error',
@@ -393,6 +513,7 @@ export class MemoryBoundedBatchProcessor implements BatchProcessor {
   clear(): void {
     this.checkpoints.clear();
     this.activeProcessing.clear();
+    this.activeExecutions.clear();
   }
 
   /**

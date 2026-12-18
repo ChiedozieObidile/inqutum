@@ -40,8 +40,10 @@
     "impact:analyze": "tsx scripts/impact-analysis.ts",
     "auth:stale": "tsx scripts/stale-authorizations.ts",
     "rollback:verify": "tsx scripts/verify-release-rollback.ts",
+    "repair:orphans": "tsx scripts/orphan-repair.ts",
     "errors:catalog": "tsx scripts/generate-error-catalog.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "ops:repair": "tsx src/ops/repair-cli.ts"
   },
   "engines": {
     "node": ">=18"

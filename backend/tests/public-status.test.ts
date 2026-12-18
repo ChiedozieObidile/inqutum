@@ -8,8 +8,9 @@ import {
   STATE_POLICY,
   STATUS_CAPABILITIES,
   publicStatusHandler,
+  publicStatusService,
 } from '../src/ops/public-status.ts';
-import { DegradedModeService } from '../src/ops/degraded-mode.service.ts';
+import { DegradedModeService, degradedModeService } from '../src/ops/degraded-mode.service.ts';
 import type { AuditEvent } from '../src/audit/audit-service.ts';
 import { createInvoiceRouter } from '../src/routes/invoice.routes.ts';
 import { createExportRouter } from '../src/routes/export.routes.ts';
@@ -35,6 +36,19 @@ function makeService(options: ConstructorParameters<typeof PublicStatusService>[
   });
   return { service, events };
 }
+
+describe('public status: process-wide wiring', () => {
+  it('the singleton projects live dependency state', async () => {
+    degradedModeService.setOverride('postgres', 'down', 'wiring test');
+    try {
+      const status = await publicStatusService.publicStatus();
+      assert.equal(status.state, 'degraded');
+      assert.notEqual(status.capabilities.invoice_creation, 'available');
+    } finally {
+      degradedModeService.clearOverride('postgres');
+    }
+  });
+});
 
 const declare = (service: PublicStatusService, state: string, extra: Record<string, unknown> = {}) =>
   service.declare({ state, reason: SECRET_REASON, expectedVersion: service.getVersion(), actorId: 'maint-1', ...extra });

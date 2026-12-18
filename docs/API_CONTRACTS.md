@@ -155,6 +155,7 @@ cursor. These semantics are pinned by
 | `GET` | `/api/invoices/:id/payment-info` | none | 200, 404, 500 | Payment details needed to settle an invoice (asset, memo, destination). |
 | `GET` | `/api/invoices/:id/email-preview` | none | 200, 404, 500 | Rendered invoice email, as HTML and text, without sending. |
 | `POST` | `/api/invoices/:id/cancel` | none | 200, 400, 404, 409 | Cancel a PENDING invoice. 409 once it is settled. |
+| `PUT` | `/api/invoices/:id` | none | 200, 400, 403, 404, 409 | Concurrent-edit safe update through a deterministic three-way merge. Sends `changes`, optional `base`/`baseVersion`, `sellerPublicKey`; 409 with unresolved fields when a STRICT merge cannot resolve collisions. |
 | `POST` | `/api/invoices/:id/verify` | none | 200, 400, 404, 500 | Verify a submitted payment and settle the invoice. |
 | `POST` | `/api/invoices/:id/simulate-payment` | none | 200, 404, 500 | Mark an invoice paid without contacting the network (sandbox only). |
 | `POST` | `/api/invoices/:id/send-email` | none | 200, 400, 404, 409, 422, 500 | Email an invoice to its customer. |
@@ -210,12 +211,19 @@ cursor. These semantics are pinned by
 | `POST` | `/api/ops/stale-projections/repair` | `admin` | 200, 401, 403 | Automate repair recommendations for detected projection drift. |
 | `POST` | `/api/ops/projections/search-index/replay` | `admin` | 200, 400, 401, 403, 409 | Rebuild the search index by replaying the audit trail through a versioned projector. Dry run by default. |
 | `POST` | `/api/ops/projections/search-index/rollback` | `admin` | 200, 401, 403, 409 | Restore the search index that the last applied replay replaced. |
+| `POST` | `/api/ops/projections/invoice-stats/replay` | `admin` | 200, 400, 401, 403, 409 | Rebuild the derived invoice-stats projection by replaying the audit trail through a versioned projector. Dry run by default. |
+| `POST` | `/api/ops/projections/invoice-stats/rollback` | `admin` | 200, 401, 403, 409 | Restore the derived invoice-stats projection that the last applied replay replaced. |
+| `GET` | `/api/ops/checkpoints` | `admin` | 200, 400, 401, 403 | List durable side-effect checkpoints filtered by state or effect. |
+| `GET` | `/api/ops/checkpoints/:key` | `admin` | 200, 401, 403, 404 | Inspect a single durable side-effect checkpoint by key. |
+| `POST` | `/api/ops/checkpoints/:key/resolve` | `admin` | 200, 400, 401, 403, 404, 409 | Resolve an in_doubt side-effect checkpoint to succeeded or failed with an operator reason. |
+| `POST` | `/api/ops/repair-records/jobs/:id/cancel` | `admin` | 200, 401, 403, 404, 409 | Cooperatively cancel a resumable record repair job, running registered cleanups and preserving its checkpoint cursor. |
 | `POST` | `/api/ops/synthetic-journey/run` | `admin` | 200, 401, 403, 503 | Run synthetic journey monitor across critical workflow with latency and dependency blame. |
 | `POST` | `/api/ops/snapshot-restore/verify` | `admin` | 200, 401, 403, 422 | Verify snapshot restore package against data invariants and rebuild derived indexes. |
 | `POST` | `/api/ops/policy/dry-run` | `admin` | 200, 400, 401, 403, 503 | Dry-run a validated policy proposal: totals plus a paginated preview of affected records. |
 | `POST` | `/api/ops/capabilities` | `admin` | 201, 400, 401, 403 | Issue an expiring, single-use capability token for one sensitive action on one target. |
 | `GET` | `/api/ops/config` | `admin` | 200, 401, 403 | Effective runtime configuration, its version and the source of each value. |
 | `PUT` | `/api/ops/config/feature-flags/:flag` | `admin` + capability | 200, 400, 401, 403, 404, 409, 503 | Set or clear a feature-flag override. Writes audit evidence first. |
+| `POST` | `/api/ops/audit-receipts/verify` | `admin` | 200, 400, 401, 403, 404, 503 | Verify a signed audit receipt for an administrative change, optionally against its stored audit event by id. |
 | `GET` | `/api/ops/ledger` | `admin` | 200, 401, 403 | Tamper-evident ledger status: head, anchor, compromised flag and deferred events. See [EVENT_LEDGER.md](EVENT_LEDGER.md). |
 | `GET` | `/api/ops/ledger/verify` | `admin` | 200, 401, 403, 409 | Verify the ledger hash chain. 409 marks it compromised and refuses appends. |
 | `GET` | `/api/ops/ledger/export` | `admin` | 200, 400, 401, 403 | Export ledger entries (`json` or `ndjson`) with anchor and head for offline verification. Raw document. |

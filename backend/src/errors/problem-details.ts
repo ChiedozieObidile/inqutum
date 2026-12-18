@@ -34,7 +34,7 @@
  */
 
 import type { Response } from 'express';
-import { redactErrorMessage } from '../security/redaction';
+import { redactErrorMessage, sanitizeObject } from '../security/redaction';
 import {
   DOMAIN_ERROR_TAXONOMY,
   type ErrorCategory,
@@ -115,6 +115,12 @@ export interface ProblemDetails {
    * Retained for clients that feature-detect the new shape.
    */
   success: false;
+  /** Legacy `ApiFailure.error` alias matching `detail` for backward compatibility. */
+  error: string;
+  /** Optional sanitized structured context (e.g. `{ from, to }`). */
+  details?: Record<string, unknown>;
+  /** Optional retry delay hint in seconds (mirrored to `Retry-After` HTTP header). */
+  retryAfterSeconds?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -128,6 +134,11 @@ export interface ProblemDetails {
 export function problemTypeUri(code: string): string {
   const slug = code.toLowerCase().replace(/_/g, '-');
   return `${PROBLEM_TYPE_BASE}${slug}`;
+}
+
+/** Returns true when `code` is a registered stable error code in `DOMAIN_ERROR_TAXONOMY`. */
+export function isStableErrorCode(code: string): boolean {
+  return Object.prototype.hasOwnProperty.call(DOMAIN_ERROR_TAXONOMY, code);
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +157,8 @@ export interface ApiFailureLike {
   correlationId?: string;
   timestamp?: string;
   httpStatus?: number;
+  details?: Record<string, unknown>;
+  retryAfterSeconds?: number;
 }
 
 /**
@@ -162,7 +175,8 @@ export function toProblemDetails(
   failure: ApiFailureLike,
   httpStatus?: number,
 ): ProblemDetails {
-  const code = failure.code || 'INTERNAL_ERROR';
+  const rawCode = typeof failure.code === 'string' ? failure.code.trim() : '';
+  const code = rawCode && isStableErrorCode(rawCode) ? rawCode : 'INTERNAL_ERROR';
   const taxonomyEntry = DOMAIN_ERROR_TAXONOMY[code] ?? DOMAIN_ERROR_TAXONOMY['INTERNAL_ERROR'];
 
   const resolvedStatus =
@@ -209,6 +223,7 @@ export function toProblemDetails(
     title: resolvedTitle,
     status: resolvedStatus,
     detail: resolvedDetail,
+    error: resolvedDetail,
     code,
     category: resolvedCategory,
     retryable: resolvedRetryable,
@@ -216,6 +231,14 @@ export function toProblemDetails(
     timestamp,
     success: false,
   };
+
+  if (failure.details && typeof failure.details === 'object') {
+    doc.details = sanitizeObject(failure.details) as Record<string, unknown>;
+  }
+
+  if (typeof failure.retryAfterSeconds === 'number' && failure.retryAfterSeconds > 0) {
+    doc.retryAfterSeconds = Math.ceil(failure.retryAfterSeconds);
+  }
 
   if (correlationId) {
     doc.instance = `/errors/instances/${correlationId}`;
@@ -256,10 +279,15 @@ export function sendProblemDetails(
   failure: ApiFailureLike,
 ): void {
   const doc = toProblemDetails(failure, httpStatus);
+  const response = res.status(doc.status);
 
-  // RFC 7807 §3: the media type for problem details is application/problem+json
-  res
-    .status(httpStatus)
-    .setHeader('Content-Type', PROBLEM_CONTENT_TYPE)
-    .json(doc);
+  // RFC 7807 §3: the media type for problem details is application/problem+json.
+  // Guard setHeader so minimal unit-test response mocks continue to work.
+  if (typeof (response as any)?.setHeader === 'function') {
+    (response as any).setHeader('Content-Type', PROBLEM_CONTENT_TYPE);
+    if (doc.retryAfterSeconds && doc.retryAfterSeconds > 0) {
+      (response as any).setHeader('Retry-After', String(doc.retryAfterSeconds));
+    }
+  }
+  response.json(doc);
 }

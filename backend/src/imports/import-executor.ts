@@ -13,10 +13,18 @@
  * import has committed and the session has moved on.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { generateInvoiceMemo } from '../utils/memo';
 import type { ImportPlan, PlannedRow } from './import-pipeline';
+import {
+  embedRecordProvenance,
+  ImportProvenanceError,
+  ImportProvenanceVerifier,
+  type ImportProvenanceBundle,
+  type ImportProvenanceManifest,
+  type RecordProvenance,
+} from './import-provenance';
 
 export interface ImportClient {
   query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount?: number | null }>;
@@ -37,6 +45,103 @@ export interface ImportSnapshot {
   updated: { id: string; before: Record<string, unknown> }[];
   /** Free-form note about where the file came from. */
   source?: string;
+  /**
+   * Cryptographic provenance of this snapshot. Optional only so snapshots
+   * written before provenance existed remain readable: when present, rollback
+   * verifies it before issuing any statement.
+   */
+  provenance?: ImportProvenance;
+}
+
+/** Tamper-evident digest of everything an undo snapshot will replay. */
+export interface ImportProvenance {
+  algorithm: 'sha256';
+  /** Number of created + updated records covered by the digest. */
+  recordCount: number;
+  /** SHA-256 over the canonical (key-sorted) snapshot payload. */
+  snapshotDigest: string;
+}
+
+/** Deterministic JSON: object keys sorted recursively, arrays kept in order. */
+function canonicalize(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalize(entry)).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const entries = Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`);
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * Computes the digest covered by an import snapshot's provenance.
+ *
+ * Only the replayable payload is covered (created/updated rows plus the
+ * identifying header); the provenance field itself is excluded, so a digest
+ * cannot be self-referential.
+ */
+export function computeSnapshotDigest(snapshot: ImportSnapshot): string {
+  return createHash('sha256')
+    .update(
+      canonicalize({
+        version: snapshot.version,
+        createdAt: snapshot.createdAt,
+        source: snapshot.source ?? null,
+        created: snapshot.created,
+        updated: snapshot.updated,
+      })
+    )
+    .digest('hex');
+}
+
+/** Attaches a fresh SHA-256 provenance block to a snapshot. */
+export function withProvenance(snapshot: ImportSnapshot): ImportSnapshot {
+  const recordCount = snapshot.created.length + snapshot.updated.length;
+  return {
+    ...snapshot,
+    provenance: {
+      algorithm: 'sha256',
+      recordCount,
+      snapshotDigest: computeSnapshotDigest(snapshot),
+    },
+  };
+}
+
+/**
+ * Verifies a snapshot's provenance.
+ *
+ * Returns `{ valid: true }` for an intact snapshot and `{ valid: false,
+ * reason }` for a legacy snapshot without provenance or a tampered one.
+ * Rollback calls this before it opens a connection.
+ */
+export function verifyImportSnapshot(
+  snapshot: ImportSnapshot
+): { valid: boolean; reason?: string } {
+  if (!snapshot.provenance) {
+    return { valid: false, reason: 'snapshot has no provenance block' };
+  }
+  if (snapshot.provenance.algorithm !== 'sha256') {
+    return {
+      valid: false,
+      reason: `unsupported provenance algorithm ${snapshot.provenance.algorithm}`,
+    };
+  }
+  const recordCount = snapshot.created.length + snapshot.updated.length;
+  if (snapshot.provenance.recordCount !== recordCount) {
+    return {
+      valid: false,
+      reason: `record count mismatch: snapshot has ${recordCount}, provenance says ${snapshot.provenance.recordCount}`,
+    };
+  }
+  const digest = computeSnapshotDigest(snapshot);
+  if (digest !== snapshot.provenance.snapshotDigest) {
+    return { valid: false, reason: 'snapshot digest does not match its contents' };
+  }
+  return { valid: true };
 }
 
 export interface ApplyResult {
@@ -47,6 +152,8 @@ export interface ApplyResult {
   updated: { line: number; id: string; changed: string[] }[];
   skipped: number;
   snapshot: ImportSnapshot;
+  /** Verified cryptographic provenance manifest when provenance was supplied (#461). */
+  provenance?: ImportProvenanceManifest;
 }
 
 export class ImportAbortedError extends Error {
@@ -55,6 +162,15 @@ export class ImportAbortedError extends Error {
     this.name = 'ImportAbortedError';
   }
 }
+
+/** Raised when a snapshot's provenance does not match its contents. */
+export class ImportProvenanceError extends ImportAbortedError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ImportProvenanceError';
+  }
+}
+
 
 /**
  * Raised when an import or rollback is cancelled (#288). It is only ever thrown
@@ -98,6 +214,23 @@ function rowToSnapshot(record: Record<string, unknown>): Record<string, unknown>
   return before;
 }
 
+export interface ApplyProvenanceOptions {
+  /** Signed provenance bundle produced by `createImportProvenance`. */
+  bundle: ImportProvenanceBundle;
+  /** Verifier backed by a `ProvenanceTrustStore` to authenticate & check the bundle before BEGIN. */
+  verifier: ImportProvenanceVerifier;
+  /** Optional raw source bytes to cross-check `manifest.sourceDigest`. */
+  sourceContent?: string | Uint8Array;
+}
+
+export interface RollbackProvenanceOptions {
+  /** Verifier enforcing rollback signer role (OWNER/MAINTAINER) and manifest integrity (#461). */
+  verifier: ImportProvenanceVerifier;
+  /** When true, refuses to roll back a snapshot that lacks a provenance manifest. */
+  requireProvenance?: boolean;
+  now?: Date;
+}
+
 export interface ApplyOptions {
   source: string;
   now?: () => Date;
@@ -107,6 +240,12 @@ export interface ApplyOptions {
    * is ignored: the import has landed and the caller still gets its snapshot.
    */
   signal?: AbortSignal;
+  /**
+   * Optional cryptographic provenance enforcement (#461). When provided, the
+   * bundle is verified and authorized before opening a DB transaction, and each
+   * written row carries its chained `RecordProvenance` in `metadata._provenance`.
+   */
+  provenance?: ApplyProvenanceOptions;
 }
 
 /**
@@ -141,7 +280,8 @@ async function insertRow(
   client: ImportClient,
   row: PlannedRow,
   source: Required<{ source: string }> | { source: string },
-  now: Date
+  now: Date,
+  recordProvenance?: RecordProvenance
 ): Promise<{ id: string; memo: string; externalId: string | null }> {
   const values = row.invoice;
   if (!values) {
@@ -153,6 +293,9 @@ async function insertRow(
   const id = randomUUID();
   const memo = values.memo ?? generateInvoiceMemo();
   const createdAt = values.createdAt ?? now;
+  const metadata = recordProvenance
+    ? embedRecordProvenance(values.metadata, recordProvenance)
+    : (values.metadata ?? {});
 
   const params: unknown[] = [
     values.sellerPublicKey,
@@ -166,7 +309,7 @@ async function insertRow(
     values.customerName ?? null,
     values.customerEmail ?? null,
     resolveExpiry(values, now).toISOString(),
-    JSON.stringify(values.metadata ?? {}),
+    JSON.stringify(metadata),
     row.externalId,
     createdAt.toISOString(),
   ];
@@ -214,6 +357,18 @@ export async function applyImport(
 
   throwIfCancelled(options.signal);
   const now = options.now?.() ?? new Date();
+
+  let verifiedProvenance: ImportProvenanceBundle | undefined;
+  if (options.provenance) {
+    options.provenance.verifier.verifyBundle(options.provenance.bundle, {
+      operation: 'import',
+      now,
+      expectedSourceContent: options.provenance.sourceContent,
+      expectedRows: plan.rows,
+    });
+    verifiedProvenance = options.provenance.bundle;
+  }
+
   const ownsClient = options.client === undefined;
   const client = options.client ?? (await db.connect());
 
@@ -225,6 +380,7 @@ export async function applyImport(
     created: [],
     updated: [],
     source: options.source,
+    ...(verifiedProvenance ? { provenance: verifiedProvenance.manifest } : {}),
   };
 
   try {
@@ -233,7 +389,8 @@ export async function applyImport(
     for (const row of plan.rows) {
       throwIfCancelled(options.signal);
       if (row.action === 'create') {
-        const inserted = await insertRow(client, row, options, now);
+        const recordProv = verifiedProvenance?.records.get(row.line);
+        const inserted = await insertRow(client, row, options, now, recordProv);
         created.push({ line: row.line, ...inserted });
         snapshot.created.push(inserted);
         continue;
@@ -264,20 +421,34 @@ export async function applyImport(
         expiresAt: 'expires_at',
         metadata: 'metadata',
       };
+      const recordProv = verifiedProvenance?.records.get(row.line);
+      let wroteMetadata = false;
       const changed = Object.entries(row.changes).filter(
         (entry): entry is [string, { from: unknown; to: unknown }] => entry[1] !== undefined
       );
       for (const [field, change] of changed) {
         const column = columnFor[field];
         if (!column) continue;
-        params.push(
-          field === 'metadata'
-            ? JSON.stringify(change.to ?? {})
-            : change.to instanceof Date
+        if (field === 'metadata') {
+          wroteMetadata = true;
+          const nextMeta = (change.to && typeof change.to === 'object' ? change.to : {}) as Record<string, unknown>;
+          params.push(JSON.stringify(recordProv ? embedRecordProvenance(nextMeta, recordProv) : nextMeta));
+        } else {
+          params.push(
+            change.to instanceof Date
               ? (change.to as Date).toISOString()
               : (change.to ?? null)
-        );
+          );
+        }
         sets.push(`${column} = $${params.length}`);
+      }
+      if (recordProv && !wroteMetadata) {
+        const existingMeta =
+          before.metadata && typeof before.metadata === 'object'
+            ? (before.metadata as Record<string, unknown>)
+            : {};
+        params.push(JSON.stringify(embedRecordProvenance(existingMeta, recordProv)));
+        sets.push(`metadata = $${params.length}`);
       }
       if (sets.length === 0) continue;
       sets.push('version = version + 1');
@@ -309,17 +480,31 @@ export async function applyImport(
     created,
     updated,
     skipped: plan.counts.skip,
-    snapshot,
+    snapshot: withProvenance(snapshot),
   };
+}
+
+export interface RollbackOptions {
+  /**
+   * Reject legacy snapshots that carry no provenance block. Defaults to
+   * false for a migration window; operators handling untrusted snapshot files
+   * should set it.
+   */
+  requireProvenance?: boolean;
 }
 
 /**
  * Undo an applied import. Restores overwritten rows and deletes inserted ones.
+ *
+ * When the snapshot carries provenance it is verified before a connection is
+ * opened; a mismatch refuses the rollback so a tampered undo file cannot
+ * delete or overwrite arbitrary rows.
  */
 export async function rollbackImport(
   db: ImportDatabase,
   snapshot: ImportSnapshot,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: RollbackOptions = {}
 ): Promise<{
   restored: number;
   deleted: number;
@@ -327,8 +512,36 @@ export async function rollbackImport(
   if (snapshot.version !== 1) {
     throw new ImportAbortedError(`unsupported snapshot version ${snapshot.version}`);
   }
+  if (provenanceOptions) {
+    if (!snapshot.provenance) {
+      if (provenanceOptions.requireProvenance) {
+        throw new ImportProvenanceError(
+          'PROVENANCE_MALFORMED',
+          'Snapshot is missing required cryptographic provenance manifest',
+          400
+        );
+      }
+    } else {
+      provenanceOptions.verifier.verifyManifest(snapshot.provenance, {
+        operation: 'rollback',
+        now: provenanceOptions.now,
+      });
+    }
+  }
   if (snapshot.created.length === 0 && snapshot.updated.length === 0) {
     return { restored: 0, deleted: 0 };
+  }
+
+  const verification = verifyImportSnapshot(snapshot);
+  if (snapshot.provenance && !verification.valid) {
+    throw new ImportProvenanceError(
+      `refusing rollback: ${verification.reason}. The snapshot was modified after it was written.`
+    );
+  }
+  if (options.requireProvenance && !verification.valid) {
+    throw new ImportProvenanceError(
+      `refusing rollback: ${verification.reason}. Re-run the import or pass --allow-unprovenanced to accept a legacy snapshot.`
+    );
   }
 
   throwIfCancelled(signal);

@@ -49,6 +49,18 @@ export type ClaimOutcome =
   | { claimed: true; checkpoint: Checkpoint; /** Took over a stale `started` run. */ recovered: boolean }
   | { claimed: false; checkpoint: Checkpoint };
 
+export interface CheckpointListFilter {
+  state?: CheckpointState | readonly CheckpointState[];
+  effect?: string;
+  limit?: number;
+}
+
+export interface CheckpointResolutionOutcome {
+  state: 'succeeded' | 'failed';
+  result?: unknown;
+  error?: string;
+}
+
 export interface CheckpointStore {
   /**
    * Atomically creates a `started` checkpoint, or takes over a `failed` one or
@@ -65,6 +77,17 @@ export interface CheckpointStore {
     now: Date
   ): Promise<Checkpoint | null>;
   get(key: string): Promise<Checkpoint | null>;
+  /** Lists checkpoints filtered by state/effect, newest updated first. */
+  list?(filter?: CheckpointListFilter): Promise<Checkpoint[]>;
+  /**
+   * Atomically resolves an `in_doubt` checkpoint to `succeeded` or `failed`.
+   * Returns null if the checkpoint does not exist or is no longer `in_doubt`.
+   */
+  resolveInDoubt?(
+    key: string,
+    outcome: CheckpointResolutionOutcome,
+    now: Date
+  ): Promise<Checkpoint | null>;
 }
 
 export const DEFAULT_STALE_AFTER_MS = 5 * 60_000;
@@ -91,6 +114,60 @@ export class CheckpointKeyReusedError extends Error {
     super(`Idempotency key ${checkpoint.key} was already used for a different request`);
     this.name = 'CheckpointKeyReusedError';
   }
+}
+
+export class CheckpointNotFoundError extends Error {
+  constructor(readonly key: string) {
+    super(`Checkpoint ${key} was not found`);
+    this.name = 'CheckpointNotFoundError';
+  }
+}
+
+export class CheckpointNotInDoubtError extends Error {
+  constructor(readonly checkpoint: Checkpoint) {
+    super(`Checkpoint ${checkpoint.key} is in state '${checkpoint.state}', not 'in_doubt'`);
+    this.name = 'CheckpointNotInDoubtError';
+  }
+}
+
+export interface ResolveInDoubtOptions {
+  key: string;
+  resolution: 'succeeded' | 'failed';
+  reason: string;
+  result?: unknown;
+  now?: () => Date;
+}
+
+/**
+ * Operator recovery path for `in_doubt` checkpoints.
+ * Transitions `in_doubt` -> `succeeded` (when external provider confirms delivery)
+ * or `in_doubt` -> `failed` (when external provider confirms non-delivery, unlocking retry).
+ */
+export async function resolveInDoubtCheckpoint(
+  store: CheckpointStore,
+  options: ResolveInDoubtOptions
+): Promise<Checkpoint> {
+  if (!store.resolveInDoubt) {
+    throw new Error('CheckpointStore does not support in_doubt resolution');
+  }
+  const existing = await store.get(options.key);
+  if (!existing) throw new CheckpointNotFoundError(options.key);
+  if (existing.state !== 'in_doubt') throw new CheckpointNotInDoubtError(existing);
+
+  const now = (options.now ?? (() => new Date()))();
+  const resolved = await store.resolveInDoubt(
+    options.key,
+    options.resolution === 'succeeded'
+      ? { state: 'succeeded', result: options.result ?? { resolvedByOperator: true, reason: options.reason } }
+      : { state: 'failed', error: options.reason },
+    now
+  );
+  if (!resolved) {
+    const latest = await store.get(options.key);
+    if (!latest) throw new CheckpointNotFoundError(options.key);
+    throw new CheckpointNotInDoubtError(latest);
+  }
+  return resolved;
 }
 
 export interface SideEffectOptions<T> {
@@ -217,6 +294,36 @@ export class MemoryCheckpointStore implements CheckpointStore {
     const checkpoint = this.checkpoints.get(key);
     return checkpoint ? clone(checkpoint) : null;
   }
+
+  async list(filter: CheckpointListFilter = {}): Promise<Checkpoint[]> {
+    const states = filter.state
+      ? new Set(Array.isArray(filter.state) ? filter.state : [filter.state])
+      : null;
+    let items = [...this.checkpoints.values()].filter((cp) => {
+      if (states && !states.has(cp.state)) return false;
+      if (filter.effect && cp.effect !== filter.effect) return false;
+      return true;
+    });
+    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.key.localeCompare(b.key));
+    if (filter.limit && filter.limit > 0) {
+      items = items.slice(0, filter.limit);
+    }
+    return items.map((cp) => clone(cp));
+  }
+
+  async resolveInDoubt(
+    key: string,
+    outcome: CheckpointResolutionOutcome,
+    now: Date
+  ): Promise<Checkpoint | null> {
+    const checkpoint = this.checkpoints.get(key);
+    if (!checkpoint || checkpoint.state !== 'in_doubt') return null;
+    checkpoint.state = outcome.state;
+    checkpoint.result = outcome.state === 'succeeded' ? clone(outcome.result ?? null) : null;
+    checkpoint.error = outcome.state === 'failed' ? (outcome.error ?? 'Resolved as failed by operator') : null;
+    checkpoint.updatedAt = now.toISOString();
+    return clone(checkpoint);
+  }
 }
 
 const COLUMNS = 'key, effect, fingerprint, state, attempt, result, error, created_at, updated_at';
@@ -281,6 +388,55 @@ export class PostgresCheckpointStore implements CheckpointStore {
 
   async get(key: string): Promise<Checkpoint | null> {
     const res = await this.pool.query(`SELECT ${COLUMNS} FROM side_effect_checkpoints WHERE key = $1`, [key]);
+    return res.rows[0] ? rowToCheckpoint(res.rows[0]) : null;
+  }
+
+  async list(filter: CheckpointListFilter = {}): Promise<Checkpoint[]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter.state) {
+      const states = Array.isArray(filter.state) ? [...filter.state] : [filter.state];
+      params.push(states);
+      conditions.push(`state = ANY($${params.length}::text[])`);
+    }
+    if (filter.effect) {
+      params.push(filter.effect);
+      conditions.push(`effect = $${params.length}`);
+    }
+
+    let sql = `SELECT ${COLUMNS} FROM side_effect_checkpoints`;
+    if (conditions.length > 0) {
+      sql += ` WHERE ${conditions.join(' AND ')}`;
+    }
+    sql += ` ORDER BY updated_at DESC, key ASC`;
+    if (filter.limit && filter.limit > 0) {
+      params.push(filter.limit);
+      sql += ` LIMIT $${params.length}`;
+    }
+
+    const res = await this.pool.query(sql, params);
+    return (res.rows ?? []).map(rowToCheckpoint);
+  }
+
+  async resolveInDoubt(
+    key: string,
+    outcome: CheckpointResolutionOutcome,
+    now: Date
+  ): Promise<Checkpoint | null> {
+    const res = await this.pool.query(
+      `UPDATE side_effect_checkpoints
+       SET state = $2, result = $3, error = $4, updated_at = $5
+       WHERE key = $1 AND state = 'in_doubt'
+       RETURNING ${COLUMNS}`,
+      [
+        key,
+        outcome.state,
+        outcome.state === 'succeeded' ? JSON.stringify(outcome.result ?? null) : null,
+        outcome.state === 'failed' ? (outcome.error ?? 'Resolved as failed by operator') : null,
+        now,
+      ]
+    );
     return res.rows[0] ? rowToCheckpoint(res.rows[0]) : null;
   }
 }

@@ -26,6 +26,13 @@ import { metrics } from '../observability/telemetry';
 import { exportAuditEvents, AuditAction } from '../audit/audit-service';
 import { classifyError } from '../errors/error-taxonomy';
 import { ConflictError } from '../concurrency/optimistic-lock';
+import {
+  ConflictResolverError,
+  ImmutableFieldConflictError,
+  TerminalStatusConflictError,
+  UnauthorizedEditError,
+  resolveMultiClientConflict,
+} from '../concurrency/conflict-resolver';
 import { invoiceLockManager } from '../concurrency/lock-manager';
 import { safeFrontendOrigin } from '../security/content-safety';
 import {
@@ -71,6 +78,7 @@ export interface InvoiceHandlers {
   getInvoices(req: Request, res: Response): Promise<void>;
   getPaymentInfo(req: Request, res: Response): Promise<void>;
   cancelInvoice(req: Request, res: Response): Promise<void>;
+  updateInvoice(req: Request, res: Response): Promise<void>;
   verifyPayment(req: Request, res: Response): Promise<void>;
   getStats(req: Request, res: Response): Promise<void>;
   simulatePayment(req: Request, res: Response): Promise<void>;
@@ -602,6 +610,183 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
           code: classified.code,
           correlationId: corrId,
         });
+      }
+    },
+
+    /**
+     * Concurrent-edit safe invoice update (#522). The client sends the snapshot
+     * version it based its edit on (`baseVersion`), its patch (`changes`), and
+     * optionally the base snapshot fields it observed (`base`). The request is
+     * authorized only for the invoice's own seller wallet; the deterministic
+     * three-way merge in resolveMultiClientConflict decides every field, and the
+     * storage layer re-checks the optimistic version so a concurrent write that
+     * lands in between is rejected with 409 instead of silently lost.
+     */
+    async updateInvoice(req: Request, res: Response) {
+      const start = performance.now();
+      const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
+
+      try {
+        const STRATEGIES = ['AUTO_MERGE', 'SERVER_WINS', 'CLIENT_WINS', 'STRICT'];
+        const strategy = req.body?.strategy === undefined || req.body.strategy === null ? 'AUTO_MERGE' : req.body.strategy;
+        if (!STRATEGIES.includes(strategy)) {
+          return sendFailure(res, 400, 'strategy must be one of AUTO_MERGE, SERVER_WINS, CLIENT_WINS, STRICT', {
+            code: 'VALIDATION_FAILED',
+            correlationId: corrId,
+          });
+        }
+        const changes = req.body?.changes;
+        if (!changes || typeof changes !== 'object' || Array.isArray(changes)) {
+          return sendFailure(res, 400, 'changes must be an object of invoice fields to edit', {
+            code: 'VALIDATION_FAILED',
+            correlationId: corrId,
+          });
+        }
+
+        const server = await storage.getInvoiceById(req.params.id);
+        if (!server) {
+          return sendFailure(res, 404, 'Invoice not found', { code: 'INVOICE_NOT_FOUND', correlationId: corrId });
+        }
+
+        const sellerPublicKey = typeof req.body?.sellerPublicKey === 'string' ? req.body.sellerPublicKey : '';
+        if (!sellerPublicKey || sellerPublicKey !== server.sellerPublicKey) {
+          metrics.recordOperation({
+            operation: 'invoice.update',
+            actor_type: 'seller',
+            result: 'failure',
+            latency_ms: performance.now() - start,
+            correlation_id: corrId,
+            http_status: 403,
+            error_code: 'UNAUTHORIZED_SELLER',
+          });
+          return sendFailure(res, 403, 'Only the invoice seller may edit this invoice', {
+            code: 'UNAUTHORIZED_SELLER',
+            correlationId: corrId,
+          });
+        }
+
+        // Base snapshot the client edited against: any base fields it echoes are
+        // overlaid on the current server truth; a missing base falls back to the
+        // server state, so every client change is then a clean merge.
+        const echoed = req.body?.base && typeof req.body.base === 'object' && !Array.isArray(req.body.base) ? req.body.base : {};
+        const base: StoredInvoice = { ...server, ...echoed, version: server.version };
+        if (Number.isSafeInteger(req.body?.baseVersion) && (req.body.baseVersion as number) >= 1) {
+          base.version = req.body.baseVersion as number;
+        }
+
+        const result = resolveMultiClientConflict(base, server, changes, {
+          strategy: strategy as any,
+          actorId: sellerPublicKey,
+          actorRole: 'SELLER',
+          clientTimestamp: Number.isFinite(Number(req.body?.clientTimestamp)) ? Number(req.body.clientTimestamp) : undefined,
+        });
+
+        if (result.unresolvedFields.length > 0) {
+          metrics.recordOperation({
+            operation: 'invoice.update',
+            actor_type: 'seller',
+            result: 'failure',
+            latency_ms: performance.now() - start,
+            correlation_id: corrId,
+            http_status: 409,
+            error_code: 'CONFLICT',
+          });
+          return sendFailure(res, 409, 'Concurrent edits to the same fields could not be merged automatically; re-read the invoice and retry', {
+            code: 'CONFLICT',
+            correlationId: corrId,
+            details: { unresolvedFields: result.unresolvedFields },
+          });
+        }
+
+        const merged = result.mergedInvoice!;
+        const delta: Record<string, unknown> = {};
+        for (const field of ['description', 'customerName', 'customerEmail', 'sellerName', 'sellerEmail', 'metadata', 'expiresAt']) {
+          if (Object.prototype.hasOwnProperty.call(changes, field)) {
+            delta[field] = (merged as any)[field];
+          }
+        }
+
+        const expectedVersion = Number.isSafeInteger(req.body?.expectedVersion) ? req.body.expectedVersion : server.version;
+        const updated = await storage.updateInvoice(req.params.id, delta, expectedVersion);
+
+        if (storage.recordAuditEvent) {
+          try {
+            await storage.recordAuditEvent({
+              action: 'INVOICE_UPDATED',
+              actor: { type: 'seller', id: sellerPublicKey, ip: req.ip, userAgent: getUserAgent(req) },
+              scope: { entityType: 'invoice', entityId: updated.id },
+              reason: 'Seller edited invoice via deterministic conflict resolution',
+              beforeState: server,
+              afterState: updated,
+              metadata: {
+                strategy: result.summary ? strategy : strategy,
+                resolvedFields: result.resolvedFields.map((f) => f.field),
+                conflictsMerged: result.hasConflicts,
+                baseVersion: result.baseVersion,
+                serverVersion: result.serverVersion,
+                newVersion: result.newVersion,
+              },
+              correlationId: corrId,
+            });
+          } catch (auditErr) {
+            console.error('Audit log error on invoice update:', auditErr);
+          }
+        }
+
+        syncNotifications(updated);
+        if (updated.version !== undefined && typeof res.setHeader === 'function') {
+          res.setHeader('ETag', String(updated.version));
+        }
+        sendSuccess(res, 200, {
+          invoice: updated,
+          resolution: {
+            resolvedFields: result.resolvedFields,
+            hasConflicts: result.hasConflicts,
+            baseVersion: result.baseVersion,
+            serverVersion: result.serverVersion,
+            newVersion: result.newVersion,
+          },
+        });
+      } catch (error: any) {
+        const duration = performance.now() - start;
+
+        if (error instanceof ImmutableFieldConflictError) {
+          return sendFailure(res, error.httpStatus, error.message, { code: 'IMMUTABLE_FIELD_CONFLICT', correlationId: corrId });
+        }
+        if (error instanceof TerminalStatusConflictError) {
+          return sendFailure(res, error.httpStatus, error.message, { code: 'TERMINAL_STATUS_CONFLICT', correlationId: corrId });
+        }
+        if (error instanceof UnauthorizedEditError) {
+          return sendFailure(res, error.httpStatus, error.message, { code: 'UNAUTHORIZED_EDIT', correlationId: corrId });
+        }
+        if (error instanceof ConflictResolverError) {
+          return sendFailure(res, error.httpStatus, error.message, { code: 'CONFLICT', correlationId: corrId });
+        }
+        if (error instanceof ConflictError) {
+          metrics.recordOperation({
+            operation: 'invoice.update',
+            actor_type: 'seller',
+            result: 'failure',
+            latency_ms: duration,
+            correlation_id: corrId,
+            http_status: 409,
+            error_code: 'CONFLICT',
+          });
+          return sendFailure(res, 409, error.message, { code: 'CONFLICT', correlationId: corrId });
+        }
+
+        logError('Update invoice error:', error);
+        const classified = classifyError(error);
+        metrics.recordOperation({
+          operation: 'invoice.update',
+          actor_type: 'seller',
+          result: 'failure',
+          latency_ms: duration,
+          correlation_id: corrId,
+          http_status: 400,
+          error_code: classified.code,
+        });
+        sendFailure(res, 400, error.message || 'Failed to update invoice', { code: classified.code, correlationId: corrId });
       }
     },
 

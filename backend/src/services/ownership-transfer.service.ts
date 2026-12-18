@@ -27,6 +27,7 @@ import {
   InvalidTransferStateError,
   InvalidTargetOwnerError,
 } from '../domain/ownership-transfer';
+import { InvariantValidator } from '../domain/state-invariants';
 
 export interface OwnershipTransferAuditEntry {
   id: string;
@@ -56,11 +57,19 @@ export class OwnershipTransferService {
   private tokenIndex = new Map<string, string>(); // transferToken -> transferId
   private resourceOwners = new Map<string, string>(); // resourceId -> currentOwnerId
   private auditHistory: OwnershipTransferAuditEntry[] = [];
+  private acceptIdempotency = new Map<
+    string,
+    { transferId: string; acceptorId: string; record: OwnershipTransferRecord }
+  >();
+  private readonly now: () => Date;
 
   constructor(
     private readonly auditCallback?: OwnershipTransferAuditCallback,
-    private readonly defaultTtlMs = 48 * 60 * 60 * 1000 // 48 hours
-  ) {}
+    private readonly defaultTtlMs = 48 * 60 * 60 * 1000, // 48 hours
+    now?: () => Date
+  ) {
+    this.now = now ?? (() => new Date());
+  }
 
   /**
    * Set or seed the known owner of a resource for authorization testing and runtime verification.
@@ -100,15 +109,27 @@ export class OwnershipTransferService {
       throw new InvalidTargetOwnerError('Target owner ID or Stellar public key is required.');
     }
 
+    // Defense-in-depth invariant validation (#518)
+    InvariantValidator.validateOwnershipTransition({
+      entityId: input.resourceId,
+      currentOwnerId: input.currentOwnerId,
+      targetOwnerId: input.targetOwnerId,
+      actorId: input.currentOwnerId,
+      actorRole: 'OWNER',
+      action: 'INITIATE',
+    });
+
     // 4. Check for existing pending transfer for this resource
+    const nowDate = this.now();
     const existingTransferId = this.activePendingByResource.get(input.resourceId);
     if (existingTransferId) {
       const existing = this.transfers.get(existingTransferId);
       if (existing && existing.status === 'PENDING_ACCEPTANCE') {
-        // Evaluate expiry lazily
-        if (Date.now() > existing.expiresAt.getTime()) {
+        // Evaluate expiry lazily (boundary-inclusive: now >= expiresAt)
+        if (nowDate.getTime() >= existing.expiresAt.getTime()) {
           existing.status = 'EXPIRED';
           this.activePendingByResource.delete(input.resourceId);
+          this.emitAudit('OWNERSHIP_TRANSFER_EXPIRED', existing, 'system', {});
         } else {
           throw new PendingTransferExistsError(existingTransferId);
         }
@@ -118,9 +139,8 @@ export class OwnershipTransferService {
     // 5. Generate record with cryptographically secure token
     const id = crypto.randomUUID();
     const transferToken = crypto.randomBytes(32).toString('hex');
-    const now = new Date();
     const ttlMs = input.ttlMs && input.ttlMs > 0 ? input.ttlMs : this.defaultTtlMs;
-    const expiresAt = new Date(now.getTime() + ttlMs);
+    const expiresAt = new Date(nowDate.getTime() + ttlMs);
 
     const record: OwnershipTransferRecord = {
       id,
@@ -132,7 +152,7 @@ export class OwnershipTransferService {
       transferToken,
       status: 'PENDING_ACCEPTANCE',
       reason: input.reason || 'Ownership transfer requested by owner.',
-      createdAt: now,
+      createdAt: nowDate,
       expiresAt,
       previousOwnerRolePostTransfer: input.previousOwnerRolePostTransfer || 'ADMIN',
     };
@@ -159,10 +179,28 @@ export class OwnershipTransferService {
    *
    * Time Complexity: O(1)
    */
-  public acceptTransfer(transferIdOrToken: string, acceptorId: string): OwnershipTransferRecord {
+  public acceptTransfer(
+    transferIdOrToken: string,
+    acceptorId: string,
+    options?: { idempotencyKey?: string }
+  ): OwnershipTransferRecord {
     const transfer = this.findTransferByIdOrToken(transferIdOrToken);
     if (!transfer) {
       throw new OwnershipTransferNotFoundError(transferIdOrToken);
+    }
+
+    const idempotencyKey =
+      typeof options?.idempotencyKey === 'string' && options.idempotencyKey.trim().length > 0
+        ? options.idempotencyKey.trim()
+        : undefined;
+    if (idempotencyKey) {
+      const cached = this.acceptIdempotency.get(idempotencyKey);
+      if (cached) {
+        if (cached.transferId === transfer.id && cached.acceptorId === acceptorId) {
+          return cached.record;
+        }
+        throw new InvalidTransferStateError(transfer.status);
+      }
     }
 
     // 1. Authorization: Only the nominated target owner can accept
@@ -177,18 +215,27 @@ export class OwnershipTransferService {
       throw new InvalidTransferStateError(transfer.status);
     }
 
-    // 3. Expiry check
-    if (Date.now() > transfer.expiresAt.getTime()) {
+    // 3. Expiry check (boundary-inclusive)
+    const nowDate = this.now();
+    if (nowDate.getTime() >= transfer.expiresAt.getTime()) {
       transfer.status = 'EXPIRED';
       this.activePendingByResource.delete(transfer.resourceId);
       this.emitAudit('OWNERSHIP_TRANSFER_EXPIRED', transfer, acceptorId, {});
       throw new OwnershipTransferExpiredError();
     }
 
-    // 4. Atomic execution: reassign owner
+    // 4. Stale-owner guard: verify resource owner has not changed out-of-band
+    const currentRegisteredOwner = this.resourceOwners.get(transfer.resourceId);
+    if (currentRegisteredOwner && currentRegisteredOwner !== transfer.currentOwnerId) {
+      throw new UnauthorizedTransferError(
+        `Initiator '${transfer.currentOwnerId}' is no longer the current owner of ${transfer.resourceType} '${transfer.resourceId}'.`
+      );
+    }
+
+    // 5. Atomic execution: reassign owner
     const previousOwnerId = transfer.currentOwnerId;
     transfer.status = 'ACCEPTED';
-    transfer.acceptedAt = new Date();
+    transfer.acceptedAt = nowDate;
     this.resourceOwners.set(transfer.resourceId, transfer.targetOwnerId);
     this.activePendingByResource.delete(transfer.resourceId);
 
@@ -197,6 +244,14 @@ export class OwnershipTransferService {
       newOwnerId: transfer.targetOwnerId,
       previousOwnerRole: transfer.previousOwnerRolePostTransfer,
     });
+
+    if (idempotencyKey) {
+      this.acceptIdempotency.set(idempotencyKey, {
+        transferId: transfer.id,
+        acceptorId,
+        record: transfer,
+      });
+    }
 
     return transfer;
   }
@@ -223,8 +278,16 @@ export class OwnershipTransferService {
       throw new InvalidTransferStateError(transfer.status);
     }
 
+    const nowDate = this.now();
+    if (nowDate.getTime() >= transfer.expiresAt.getTime()) {
+      transfer.status = 'EXPIRED';
+      this.activePendingByResource.delete(transfer.resourceId);
+      this.emitAudit('OWNERSHIP_TRANSFER_EXPIRED', transfer, actorId, {});
+      throw new OwnershipTransferExpiredError();
+    }
+
     transfer.status = 'CANCELLED';
-    transfer.cancelledAt = new Date();
+    transfer.cancelledAt = nowDate;
     this.activePendingByResource.delete(transfer.resourceId);
 
     this.emitAudit('OWNERSHIP_TRANSFER_CANCELLED', transfer, actorId, {
@@ -256,8 +319,16 @@ export class OwnershipTransferService {
       throw new InvalidTransferStateError(transfer.status);
     }
 
+    const nowDate = this.now();
+    if (nowDate.getTime() >= transfer.expiresAt.getTime()) {
+      transfer.status = 'EXPIRED';
+      this.activePendingByResource.delete(transfer.resourceId);
+      this.emitAudit('OWNERSHIP_TRANSFER_EXPIRED', transfer, actorId, {});
+      throw new OwnershipTransferExpiredError();
+    }
+
     transfer.status = 'REJECTED';
-    transfer.rejectedAt = new Date();
+    transfer.rejectedAt = nowDate;
     this.activePendingByResource.delete(transfer.resourceId);
 
     this.emitAudit('OWNERSHIP_TRANSFER_REJECTED', transfer, actorId, {
@@ -341,7 +412,7 @@ export class OwnershipTransferService {
     const transfer = this.transfers.get(transferId);
     if (!transfer) return undefined;
 
-    if (transfer.status === 'PENDING_ACCEPTANCE' && Date.now() > transfer.expiresAt.getTime()) {
+    if (transfer.status === 'PENDING_ACCEPTANCE' && this.now().getTime() >= transfer.expiresAt.getTime()) {
       transfer.status = 'EXPIRED';
       this.activePendingByResource.delete(transfer.resourceId);
       this.emitAudit('OWNERSHIP_TRANSFER_EXPIRED', transfer, 'system', {});
@@ -351,17 +422,58 @@ export class OwnershipTransferService {
   }
 
   /**
+   * Returns a read-only point-in-time snapshot of registered resource owners and
+   * all transfer records for invariant monitoring (#464).
+   *
+   * Time Complexity: O(R + T)
+   */
+  public getOwnershipSnapshot(): {
+    resourceOwners: Map<string, string>;
+    transfers: OwnershipTransferRecord[];
+  } {
+    return {
+      resourceOwners: new Map(this.resourceOwners),
+      transfers: Array.from(this.transfers.values()),
+    };
+  }
+
+  /**
+   * Sweeps all active pending transfers and transitions any overdue records to
+   * `EXPIRED`, releasing their resource locks.
+   */
+  public expirePendingTransfers(): OwnershipTransferRecord[] {
+    const expired: OwnershipTransferRecord[] = [];
+    const nowMs = this.now().getTime();
+
+    for (const [resourceId, transferId] of Array.from(this.activePendingByResource.entries())) {
+      const record = this.transfers.get(transferId);
+      if (!record) {
+        this.activePendingByResource.delete(resourceId);
+        continue;
+      }
+      if (record.status === 'PENDING_ACCEPTANCE' && nowMs >= record.expiresAt.getTime()) {
+        record.status = 'EXPIRED';
+        this.activePendingByResource.delete(resourceId);
+        this.emitAudit('OWNERSHIP_TRANSFER_EXPIRED', record, 'system', {});
+        expired.push(record);
+      }
+    }
+
+    return expired;
+  }
+
+  /**
    * Lists all transfer history for a given resource.
    *
    * Time Complexity: O(T)
    */
   public listTransfers(resourceId: string): OwnershipTransferRecord[] {
     const results: OwnershipTransferRecord[] = [];
-    const now = Date.now();
+    const nowMs = this.now().getTime();
 
     for (const record of this.transfers.values()) {
       if (record.resourceId === resourceId) {
-        if (record.status === 'PENDING_ACCEPTANCE' && now > record.expiresAt.getTime()) {
+        if (record.status === 'PENDING_ACCEPTANCE' && nowMs >= record.expiresAt.getTime()) {
           record.status = 'EXPIRED';
           this.activePendingByResource.delete(resourceId);
         }
@@ -391,7 +503,7 @@ export class OwnershipTransferService {
   ): void {
     const entry: OwnershipTransferAuditEntry = {
       id: crypto.randomUUID(),
-      timestamp: new Date().toISOString(),
+      timestamp: this.now().toISOString(),
       type,
       transferId: record.id,
       resourceType: record.resourceType,
