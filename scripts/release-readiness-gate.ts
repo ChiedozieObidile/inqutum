@@ -44,16 +44,71 @@ export interface ReadinessReport {
   gates: Record<string, GateResult>;
 }
 
+export class UnauthorizedReleaseGateError extends Error {
+  readonly code = 'UNAUTHORIZED_RELEASE_GATE';
+  readonly httpStatus = 403;
+
+  constructor(actorRole: string) {
+    super(`Actor role '${actorRole}' is not authorized to run release readiness gates.`);
+    this.name = 'UnauthorizedReleaseGateError';
+  }
+}
+
 export interface GateOptions {
   repoRoot?: string;
   allowDestructive?: boolean;
   /** Destructive actions a maintainer approved for this release, named as the plan names them. */
   approvedDestructive?: string[];
+  /** Maintainer identity attributing `--approve-destructive` overrides. */
+  approvedBy?: string;
+  /** When true, `--approve-destructive` fails unless `approvedBy` is non-empty. */
+  requireAttribution?: boolean;
+  /** Caller role invoking the gate (OWNER/ADMIN/RELEASE_MANAGER allowed; VIEWER/COLLABORATOR/ANONYMOUS rejected). */
+  actorRole?: string;
   /** Target database for post-migration checks and the rollback rehearsal. Only SELECTs are issued. */
   database?: ValidationDatabase;
+  /** Transient DB connection retries (default: 2). */
+  dbRetries?: number;
+  /** Initial backoff delay in ms for DB retries (default: 25). */
+  dbRetryDelayMs?: number;
+  /** Optional target runtime environment to validate production safety invariants. */
+  releaseEnv?: NodeJS.ProcessEnv;
   /** Deployed API base URL including `/api`. Enables the live smoke probe. */
   smokeUrl?: string;
   probe?: ProbeOptions;
+}
+
+const AUTHORIZED_RELEASE_ROLES = new Set(['OWNER', 'ADMIN', 'RELEASE_MANAGER']);
+
+function isTransientDbError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  if (code === '42501' || code === '28P01') return false;
+  if (code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'ECONNREFUSED' || code === '57P03') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /ECONNRESET|ETIMEDOUT|ECONNREFUSED|57P03|connection terminated/i.test(msg);
+}
+
+async function withTransientDbRetry<T>(
+  op: () => Promise<T>,
+  retries = 2,
+  delayMs = 25
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await op();
+    } catch (err) {
+      if (attempt >= retries || !isTransientDbError(err)) {
+        throw err;
+      }
+      attempt++;
+      if (delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs * attempt));
+      }
+    }
+  }
 }
 
 /** Legacy cleanup already reviewed and documented in docs/MIGRATIONS.md. */
@@ -152,7 +207,7 @@ export function checkRollbackDocumentation(repoRoot: string): MigrationArtifactR
 
 export async function checkMigrationsGate(
   repoRoot: string,
-  options: Pick<GateOptions, 'approvedDestructive' | 'database'> = {}
+  options: Pick<GateOptions, 'approvedDestructive' | 'approvedBy' | 'requireAttribution' | 'database' | 'dbRetries' | 'dbRetryDelayMs'> = {}
 ): Promise<GateResult> {
   const schemaPath = path.join(repoRoot, 'db', 'schema.sql');
   const details: string[] = [];
@@ -176,6 +231,16 @@ export async function checkMigrationsGate(
 
   // Invariant 1: Destructive operations must be verified against approved transitions and have rollback notes
   const releaseApprovals = (options.approvedDestructive ?? []).map((name) => name.trim().toLowerCase()).filter(Boolean);
+  if (options.requireAttribution && releaseApprovals.length > 0 && (!options.approvedBy || options.approvedBy.trim().length === 0)) {
+    return {
+      name: 'Migrations & Schema Convergence Gate',
+      category: 'migrations',
+      status: 'FAIL',
+      summary: 'Destructive-action approval requires maintainer attribution (--approved-by).',
+      details: [`Unattributed approvals: ${releaseApprovals.join(', ')}`],
+      remediation: 'Pass --approved-by=<maintainer> when using --approve-destructive.',
+    };
+  }
   const approvedTransitions = new Set([...BASELINE_APPROVED_DESTRUCTIVE, ...releaseApprovals]);
   const unapprovedDestructive = plan.destructive.filter((d) => !approvedTransitions.has(d.name));
 
@@ -273,7 +338,11 @@ export async function checkMigrationsGate(
   if (options.database) {
     let report;
     try {
-      report = await runPostChecks(options.database, plan);
+      report = await withTransientDbRetry(
+        () => runPostChecks(options.database!, plan),
+        options.dbRetries ?? 2,
+        options.dbRetryDelayMs ?? 25
+      );
     } catch (err) {
       return {
         name: 'Migrations & Schema Convergence Gate',
@@ -306,7 +375,10 @@ export async function checkMigrationsGate(
   };
 }
 
-export async function checkSecurityGate(repoRoot: string): Promise<GateResult> {
+export async function checkSecurityGate(
+  repoRoot: string,
+  options: Pick<GateOptions, 'releaseEnv'> = {}
+): Promise<GateResult> {
   const details: string[] = [];
   const violations: string[] = [];
 
@@ -374,7 +446,43 @@ export async function checkSecurityGate(repoRoot: string): Promise<GateResult> {
         violations.push('Notification payload must not copy customer/payer PII.');
       }
     }
+    if (violations.length > 0) {
+      return {
+        name: 'Security & Secret Leakage Gate',
+        category: 'security',
+        status: 'FAIL',
+        summary: 'Notification PII boundary violation detected.',
+        details: violations,
+        remediation: 'Ensure customer/payer PII is never copied into notification payloads.',
+      };
+    }
     details.push('Verified PII isolation in notification pipelines.');
+  }
+
+  // Check 4: Production release environment safety invariants
+  const env = options.releaseEnv;
+  if (env && env.NODE_ENV === 'production') {
+    const envViolations: string[] = [];
+    if (env.ALLOW_SIMULATE === 'true') {
+      envViolations.push('ALLOW_SIMULATE must not be true in production.');
+    }
+    if (env.FRONTEND_URL === '*' || env.FRONTEND_URLS === '*') {
+      envViolations.push('Wildcard CORS origin (*) is forbidden in production.');
+    }
+    if (env.JOBS_ADMIN_TOKEN !== undefined && env.JOBS_ADMIN_TOKEN.length < 16) {
+      envViolations.push('JOBS_ADMIN_TOKEN must be at least 16 characters in production.');
+    }
+    if (envViolations.length > 0) {
+      return {
+        name: 'Security & Secret Leakage Gate',
+        category: 'security',
+        status: 'FAIL',
+        summary: 'Production release environment failed security configuration invariants.',
+        details: envViolations,
+        remediation: 'Set ALLOW_SIMULATE=false, explicit FRONTEND_URL origin, and strong admin tokens.',
+      };
+    }
+    details.push('Verified production environment security invariants.');
   }
 
   return {
@@ -501,12 +609,24 @@ export async function checkSmokeTestsGate(
   };
 }
 
-export async function checkRollbackRehearsalGate(options: Pick<GateOptions, 'database'> = {}): Promise<GateResult> {
+export async function checkRollbackRehearsalGate(
+  options: Pick<GateOptions, 'database' | 'dbRetries' | 'dbRetryDelayMs'> = {}
+): Promise<GateResult> {
   const details: string[] = [];
 
   // Without a target, rehearse against a coherent fixture so the invariant suite itself is exercised.
   const coherentDb: ValidationDatabase = {
     async query(sql: string) {
+      if (sql.includes('pg_class')) {
+        return {
+          rows: [
+            { name: 'invoices' },
+            { name: 'transactions' },
+            { name: 'payment_events' },
+            { name: 'jobs' },
+          ],
+        };
+      }
       if (sql.includes('information_schema.tables')) {
         return {
           rows: [
@@ -524,7 +644,11 @@ export async function checkRollbackRehearsalGate(options: Pick<GateOptions, 'dat
 
   let report;
   try {
-    report = await runRestoreValidation(options.database ?? coherentDb);
+    report = await withTransientDbRetry(
+      () => runRestoreValidation(options.database ?? coherentDb),
+      options.dbRetries ?? 2,
+      options.dbRetryDelayMs ?? 25
+    );
   } catch (err) {
     return {
       name: 'Rollback & Disaster Recovery Rehearsal Gate',
@@ -536,7 +660,7 @@ export async function checkRollbackRehearsalGate(options: Pick<GateOptions, 'dat
     };
   }
 
-  if (!report.ok || report.totalViolations > 0) {
+  if (!report.ok || report.totalViolations > 0 || report.tablesMissing.length > 0) {
     return {
       name: 'Rollback & Disaster Recovery Rehearsal Gate',
       category: 'rollback_rehearsal',
@@ -565,11 +689,16 @@ export async function checkRollbackRehearsalGate(options: Pick<GateOptions, 'dat
 }
 
 export async function runReleaseReadinessGate(options: GateOptions = {}): Promise<ReadinessReport> {
+  const actorRole = (options.actorRole ?? 'RELEASE_MANAGER').toUpperCase();
+  if (!AUTHORIZED_RELEASE_ROLES.has(actorRole)) {
+    throw new UnauthorizedReleaseGateError(actorRole);
+  }
+
   const repoRoot = options.repoRoot ?? path.resolve(__dirname, '..');
 
   const [migrations, security, smoke, rollback] = await Promise.all([
     checkMigrationsGate(repoRoot, options),
-    checkSecurityGate(repoRoot),
+    checkSecurityGate(repoRoot, options),
     checkSmokeTestsGate(repoRoot, options),
     checkRollbackRehearsalGate(options),
   ]);
@@ -606,6 +735,7 @@ if (
   const isCheck = process.argv.includes('--check');
   const flag = (name: string) => process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
   const approvedDestructive = flag('approve-destructive')?.split(',');
+  const approvedBy = flag('approved-by');
   const databaseUrl = process.env.RELEASE_GATE_DATABASE_URL;
 
   // pg lives in backend/node_modules; the session is read-only so a gate run can never write.
@@ -618,7 +748,7 @@ if (
       })
     : null;
 
-  runReleaseReadinessGate({ approvedDestructive, smokeUrl: flag('smoke-url'), database: pool ?? undefined })
+  runReleaseReadinessGate({ approvedDestructive, approvedBy, smokeUrl: flag('smoke-url'), database: pool ?? undefined })
     .finally(() => pool?.end())
     .then((report) => {
       if (isJson) {
