@@ -1,5 +1,10 @@
 import { v4 as uuidv4 } from 'uuid';
 import {
+  generateCorrelationId,
+  getCorrelationId,
+  runWithCorrelationContext,
+} from '../observability/correlation';
+import {
   DEFAULT_RETRY_POLICY,
   EnqueueOptions,
   Job,
@@ -45,7 +50,7 @@ export class JobQueue {
       lockedUntil: null,
       lockedBy: null,
       idempotencyKey: options.idempotencyKey ?? null,
-      correlationId: options.correlationId ?? null,
+      correlationId: options.correlationId ?? getCorrelationId() ?? null,
       errors: [],
       result: null,
       createdAt: now.toISOString(),
@@ -150,44 +155,65 @@ export class JobWorker {
     const cleanups: Array<() => Promise<void> | void> = [];
     this.activeExecutions.set(claimed.id, { controller, cleanups });
 
-    try {
-      const result = await handler(claimed.payload, {
-        job: claimed,
+    const jobCorrelationId = claimed.correlationId ?? generateCorrelationId('job');
+    return runWithCorrelationContext(
+      {
+        correlationId: jobCorrelationId,
+        source: 'job',
+        jobId: claimed.id,
         attempt: claimed.attempts,
-        idempotencyKey: claimed.idempotencyKey ?? claimed.id,
-        signal: controller.signal,
-        onCleanup: (cleanupFn) => cleanups.push(cleanupFn),
-      });
+      },
+      async () => {
+        try {
+          const result = await handler(claimed.payload, {
+            job: claimed,
+            attempt: claimed.attempts,
+            idempotencyKey: claimed.idempotencyKey ?? claimed.id,
+            signal: controller.signal,
+            onCleanup: (cleanupFn) => cleanups.push(cleanupFn),
+          });
 
-      if (controller.signal.aborted) {
-        await this.executeCleanups(cleanups, claimed.id);
-        const reason =
-          controller.signal.reason instanceof Error
-            ? controller.signal.reason.message
-            : 'Job cancelled during execution';
-        const cancelled = await this.store.cancel(claimed.id, reason, this.now());
-        this.log('job cancelled cooperatively during execution', { jobId: claimed.id });
-        return cancelled ?? claimed;
-      }
+          if (controller.signal.aborted) {
+            await this.executeCleanups(cleanups, claimed.id);
+            const reason =
+              controller.signal.reason instanceof Error
+                ? controller.signal.reason.message
+                : 'Job cancelled during execution';
+            const cancelled = await this.store.cancel(claimed.id, reason, this.now());
+            this.log('job cancelled cooperatively during execution', {
+              jobId: claimed.id,
+              correlationId: jobCorrelationId,
+            });
+            return cancelled ?? claimed;
+          }
 
-      await this.executeCleanups(cleanups, claimed.id);
-      const done = await this.store.markSucceeded(claimed.id, this.workerId, result, this.now());
-      if (!done) {
-        this.log('lease lost or job cancelled before completion; result discarded', { jobId: claimed.id });
+          await this.executeCleanups(cleanups, claimed.id);
+          const done = await this.store.markSucceeded(claimed.id, this.workerId, result, this.now());
+          if (!done) {
+            this.log('lease lost or job cancelled before completion; result discarded', {
+              jobId: claimed.id,
+              correlationId: jobCorrelationId,
+            });
+          }
+          return done ?? claimed;
+        } catch (err) {
+          await this.executeCleanups(cleanups, claimed.id);
+          if (err instanceof JobCancelledError || controller.signal.aborted) {
+            const reason = err instanceof Error ? err.message : 'Job cancelled during execution';
+            const cancelled = await this.store.cancel(claimed.id, reason, this.now());
+            this.log('job cancelled during execution', {
+              jobId: claimed.id,
+              reason,
+              correlationId: jobCorrelationId,
+            });
+            return cancelled ?? claimed;
+          }
+          return this.handleFailure(claimed, err);
+        } finally {
+          this.activeExecutions.delete(claimed.id);
+        }
       }
-      return done ?? claimed;
-    } catch (err) {
-      await this.executeCleanups(cleanups, claimed.id);
-      if (err instanceof JobCancelledError || controller.signal.aborted) {
-        const reason = err instanceof Error ? err.message : 'Job cancelled during execution';
-        const cancelled = await this.store.cancel(claimed.id, reason, this.now());
-        this.log('job cancelled during execution', { jobId: claimed.id, reason });
-        return cancelled ?? claimed;
-      }
-      return this.handleFailure(claimed, err);
-    } finally {
-      this.activeExecutions.delete(claimed.id);
-    }
+    );
   }
 
   /** Drains all currently-due jobs. */
@@ -240,6 +266,7 @@ export class JobWorker {
       jobId: job.id,
       type: job.type,
       attempt: job.attempts,
+      correlationId: job.correlationId ?? getCorrelationId() ?? null,
       error: error.message,
     });
     return updated ?? job;
