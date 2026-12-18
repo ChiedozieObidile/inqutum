@@ -22,6 +22,7 @@ import {
   toProblemDetails,
   sendProblemDetails,
   problemTypeUri,
+  isStableErrorCode,
   PROBLEM_TYPE_BASE,
   PROBLEM_CONTENT_TYPE,
   type ProblemDetails,
@@ -289,7 +290,42 @@ describe('sendProblemDetails — Express helper', () => {
     assert.ok(body.title?.length > 0);
     assert.equal(body.status, 404);
     assert.ok(body.detail?.length > 0);
+    assert.equal(body.error, body.detail);
     assert.equal(body.success, false);
+  });
+
+  it('normalizes unregistered error codes to INTERNAL_ERROR and sets Retry-After on retryable problems', () => {
+    assert.equal(isStableErrorCode('MEMO_MISMATCH'), true);
+    assert.equal(isStableErrorCode('TOTALLY_UNKNOWN_CODE_XYZ'), false);
+
+    const unknownDoc = toProblemDetails({ success: false, error: 'boom', code: 'TOTALLY_UNKNOWN_CODE_XYZ' });
+    assert.equal(unknownDoc.code, 'INTERNAL_ERROR');
+    assert.equal(unknownDoc.type, 'https://quittance.app/errors/internal-error');
+
+    const res = makeRes();
+    sendProblemDetails(res as any, 429, {
+      success: false,
+      error: 'Too many requests',
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: 12,
+      details: { apiKey: 'secret-value', limit: 100 },
+    });
+    assert.equal(res.captured.headers['retry-after'], '12');
+    assert.equal((res.captured.body as ProblemDetails).details?.limit, 100);
+  });
+
+  it('works with minimal response mocks that lack setHeader', () => {
+    let capturedBody: unknown;
+    const minimalRes = {
+      status: () => ({
+        json: (body: unknown) => {
+          capturedBody = body;
+        },
+      }),
+    };
+    sendProblemDetails(minimalRes as any, 400, { success: false, error: 'Bad request', code: 'VALIDATION_FAILED' });
+    assert.equal((capturedBody as ProblemDetails).code, 'VALIDATION_FAILED');
+    assert.equal((capturedBody as ProblemDetails).error, 'Bad request');
   });
 });
 

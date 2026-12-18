@@ -201,7 +201,7 @@ regenerating fails `backend/tests/error-remediation.test.ts`.
 | `WEBHOOK_EVENT_ID_CONFLICT` | 422 | VALIDATION | no | Do not reuse an existing event ID with conflicting payload content. Use a new event ID for distinct events. | 1. Verify that distinct webhook events generate distinct, globally unique event IDs.<br>2. If modifying an existing event payload, assign a new event ID before sending. | |
 | `WEBHOOK_EVENT_ID_EXPIRED` | 410 | LIFECYCLE | no | The retention window for this event ID has expired. Submit new events with fresh event IDs. | 1. Do not resend webhook events older than the 7-day retention TTL window.<br>2. Generate a new event ID if the event must be processed again. | |
 
-### Capability tokens (9 codes)
+### Capability tokens (11 codes)
 
 | Code | HTTP | Category | Retryable | Recovery action | Remediation hints |
 | --- | --- | --- | --- | --- | --- |
@@ -214,6 +214,26 @@ regenerating fails `backend/tests/error-remediation.test.ts`.
 | `CAPABILITY_IN_USE` | 409 | LIFECYCLE | yes | Wait for the in-flight action to finish; single-use tokens refuse concurrency. | 1. Wait for the original request that holds this token to complete.<br>2. Retry once it settles. | |
 | `CAPABILITY_ALREADY_USED` | 409 | LIFECYCLE | no | Each token is single-use; request a new one for another action. | 1. Request a new capability token.<br>2. Retry with the new token. | |
 | `CAPABILITY_LEDGER_FULL` | 503 | INTERNAL | yes | The token ledger is at capacity; retry shortly. | 1. Retry after a few seconds as in-flight tokens expire.<br>2. If it persists, raise the ledger capacity so reserved tokens can be tracked. | |
+| `PERMISSION_DENIED` | 403 | AUTHORIZATION | no | Ensure you are authenticated with the required role or wallet identity. | 1. Verify that the signed-in wallet or operator role owns the requested resource.<br>2. Request access or an elevated role from the workspace owner if needed. | |
+| `REQUESTER_MISMATCH` | 403 | AUTHORIZATION | no | Use the X-Requester header or wallet proof matching the target seller. | 1. Confirm X-Requester or your signed wallet proof matches the sellerPublicKey parameter.<br>2. Retry with matching requester credentials. | |
+
+### Input limits, jobs, checkpoints & receipts (13 codes)
+
+| Code | HTTP | Category | Retryable | Recovery action | Remediation hints |
+| --- | --- | --- | --- | --- | --- |
+| `PAYLOAD_TOO_LARGE` | 413 | VALIDATION | no | Reduce the payload size to under 100 KB before resubmitting. | 1. Split large operations or batches into smaller requests.<br>2. Remove unnecessary metadata or attachments from the request body. | |
+| `CARDINALITY_LIMIT_EXCEEDED` | 400 | VALIDATION | no | Reduce the number of properties, keys, or array items. | 1. Keep metadata or filter parameters to under 50 keys.<br>2. Ensure array parameters contain no more than 100 elements. | |
+| `INPUT_DEPTH_EXCEEDED` | 400 | VALIDATION | no | Flatten deep nested structures before submitting. | 1. Ensure request data nesting is 5 levels or fewer.<br>2. Flatten nested objects into shallow key-value pairs. | |
+| `QUERY_TOO_LARGE` | 400 | VALIDATION | no | Shorten query string parameters or use request body. | 1. Reduce the length and number of query parameters.<br>2. Omit default filter values to keep URL concise. | |
+| `REPAIR_JOB_ALREADY_COMPLETED` | 409 | LIFECYCLE | no | Inspect the completed repair job report; no cancellation is needed. | 1. Call GET /api/ops/repair-records/jobs/:id to review the completed summary. | |
+| `CHECKPOINT_NOT_FOUND` | 404 | NOT_FOUND | no | List open checkpoints via GET /api/ops/checkpoints to verify the key. | 1. Call GET /api/ops/checkpoints to inspect existing checkpoint keys. | |
+| `CHECKPOINT_NOT_IN_DOUBT` | 409 | LIFECYCLE | no | Inspect the checkpoint state before retrying or resolving. | 1. Call GET /api/ops/checkpoints/:key to check the current state. | |
+| `INVALID_CHECKPOINT_RESOLUTION` | 400 | VALIDATION | no | Provide resolution ("succeeded" or "failed") and a non-empty reason. | 1. Set resolution to "succeeded" or "failed" and include an operator reason. | |
+| `JOB_ALREADY_COMPLETED` | 409 | LIFECYCLE | no | The job has already succeeded. Safe cancellation cannot rollback a completed job. | 1. Inspect the completed job result via GET /api/jobs/:id.<br>2. If the work needs to be undone, execute an application-level compensating action. | |
+| `JOB_NOT_CANCELLABLE` | 409 | LIFECYCLE | no | Verify the job status before attempting cancellation. | 1. Check the current status with GET /api/jobs/:id.<br>2. Only queued, running, or dead jobs can be cancelled. | |
+| `JOB_CANCELLED` | 400 | LIFECYCLE | no | The job was stopped prior to completion. Requeue if execution is still required. | 1. Check the cancellation reason recorded on the job.<br>2. Requeue the job via POST /api/jobs/:id/retry if desired. | |
+| `INVALID_RECEIPT` | 400 | VALIDATION | no | Provide a valid delivery receipt structure including cryptographic hash. | 1. Ensure all receipt fields (receiptId, notificationId, dedupKey, recipient, hash) are provided.<br>2. Verify that receipt payload has not been modified. | |
+| `WEBHOOK_HANDLER_FAILED` | 500 | INTERNAL | yes | Retry delivery; the webhook endpoint remains idempotent by event ID. | 1. Retry the webhook delivery with the same X-Webhook-Event-Id.<br>2. Check backend logs for correlationId if retries continue to fail. | |
 
 <!-- END GENERATED CATALOG -->
 
