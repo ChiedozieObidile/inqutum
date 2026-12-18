@@ -341,9 +341,7 @@ export const DOMAIN_ERROR_TAXONOMY: Record<string, DomainErrorDefinition> = {
       'List your invoices from the dashboard to confirm it still exists.',
     ],
   },
-  INVOICE_CANNOT_CANCEL: {
-    code: 'INVOICE_CANNOT_CANCEL',
-    category: 'LIFECYCLE',
+  INVOICE_CANNOT_CANCEL: {    code: 'INVOICE_CANNOT_CANCEL',    category: 'LIFECYCLE',
     httpStatus: 400,
     retryable: false,
     userSafeMessage: 'Only pending invoices can be cancelled',
@@ -351,6 +349,42 @@ export const DOMAIN_ERROR_TAXONOMY: Record<string, DomainErrorDefinition> = {
     remediation: [
       'Refresh the invoice to confirm its current status.',
       'Take no further action if it is PAID or EXPIRED; only PENDING invoices can be cancelled.',
+    ],
+  },
+  IMMUTABLE_FIELD_CONFLICT: {
+    code: 'IMMUTABLE_FIELD_CONFLICT',
+    category: 'VALIDATION',
+    httpStatus: 400,
+    retryable: false,
+    userSafeMessage: 'Financial and settlement fields cannot be edited',
+    recoveryAction: 'Remove amount, asset, memo or payment fields from the edit and retry.',
+    remediation: [
+      'Remove immutable settlement fields (amount, asset, memo, payment hash) from the request.',
+      'Resubmit editing only descriptive fields such as description or customer details.',
+    ],
+  },
+  TERMINAL_STATUS_CONFLICT: {
+    code: 'TERMINAL_STATUS_CONFLICT',
+    category: 'LIFECYCLE',
+    httpStatus: 409,
+    retryable: false,
+    userSafeMessage: 'This invoice can no longer be edited',
+    recoveryAction: 'Paid, cancelled or expired invoices are read-only; create a new invoice instead.',
+    remediation: [
+      'Refresh the invoice to confirm its current status.',
+      'Create a new invoice for any further changes instead of editing a settled one.',
+    ],
+  },
+  UNAUTHORIZED_EDIT: {
+    code: 'UNAUTHORIZED_EDIT',
+    category: 'AUTHORIZATION',
+    httpStatus: 403,
+    retryable: false,
+    userSafeMessage: 'You are not allowed to edit this invoice',
+    recoveryAction: 'Only the invoice seller can apply edits.',
+    remediation: [
+      'Connect the wallet that created the invoice.',
+      'Retry the edit from the seller account that owns the invoice.',
     ],
   },
   CORS_ORIGIN_DENIED: {
@@ -1376,6 +1410,42 @@ export const DOMAIN_ERROR_TAXONOMY: Record<string, DomainErrorDefinition> = {
     remediation: [
       'Retry after a few seconds as in-flight tokens expire.',
       'If it persists, raise the ledger capacity so reserved tokens can be tracked.',
+    ],
+  },
+  PERMISSION_DENIED: {
+    code: 'PERMISSION_DENIED',
+    category: 'AUTHORIZATION',
+    httpStatus: 403,
+    retryable: false,
+    userSafeMessage: 'You do not have permission to perform this action',
+    recoveryAction: 'Ensure you are authenticated with the required role or wallet identity.',
+    remediation: [
+      'Verify that the signed-in wallet or operator role owns the requested resource.',
+      'Request access or an elevated role from the workspace owner if needed.',
+    ],
+  },
+  REQUESTER_MISMATCH: {
+    code: 'REQUESTER_MISMATCH',
+    category: 'AUTHORIZATION',
+    httpStatus: 403,
+    retryable: false,
+    userSafeMessage: 'Authenticated requester does not match the requested seller',
+    recoveryAction: 'Use the X-Requester header or wallet proof matching the target seller.',
+    remediation: [
+      'Confirm X-Requester or your signed wallet proof matches the sellerPublicKey parameter.',
+      'Retry with matching requester credentials.',
+    ],
+  },
+  WEBHOOK_HANDLER_FAILED: {
+    code: 'WEBHOOK_HANDLER_FAILED',
+    category: 'INTERNAL',
+    httpStatus: 500,
+    retryable: true,
+    userSafeMessage: 'Webhook event handler failed while processing event',
+    recoveryAction: 'Retry delivery; the webhook endpoint remains idempotent by event ID.',
+    remediation: [
+      'Retry the webhook delivery with the same X-Webhook-Event-Id.',
+      'Check backend logs for correlationId if retries continue to fail.',
     ],
   },
 };

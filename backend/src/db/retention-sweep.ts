@@ -24,6 +24,8 @@
  *      still present. Any mismatch rolls the whole sweep back.
  */
 
+import { createHash } from 'node:crypto';
+
 import {
   RETENTION_POLICY,
   TABLE_CLASS,
@@ -160,10 +162,40 @@ export async function buildRetentionPlan(
   return { ...planRetention(records, { now, sampleLimit: options.sampleLimit }), dryRun };
 }
 
+/** Exact ids deleted per table, kept so an operator can re-verify the run. */
+export type DeletionManifest = Record<string, string[]>;
+
 /** What an apply run actually did, as opposed to what the plan intended. */
 interface ApplyOutcome {
   deleted: number;
   verifiedTables: string[];
+  manifest: DeletionManifest;
+}
+
+/** Canonical, order-independent serialisation of a deletion manifest. */
+function canonicalManifest(manifest: DeletionManifest): string {
+  return JSON.stringify(
+    Object.keys(manifest)
+      .sort()
+      .map((table) => [table, [...manifest[table]].sort()])
+  );
+}
+
+/** SHA-256 of the canonical manifest, recorded alongside the sweep result. */
+export function digestDeletionManifest(manifest: DeletionManifest): string {
+  return createHash('sha256').update(canonicalManifest(manifest)).digest('hex');
+}
+
+/**
+ * Recomputes the digest of a manifest. Returns false for any edit, addition,
+ * removal or reordering of the recorded ids.
+ */
+export function verifyDeletionManifest(
+  manifest: DeletionManifest,
+  digest: string | null
+): boolean {
+  if (!digest) return false;
+  return digestDeletionManifest(manifest) === digest;
 }
 
 /**
@@ -188,6 +220,7 @@ async function applyDeletes(
 
   let deleted = 0;
   const verifiedTables: string[] = [];
+  const manifest: DeletionManifest = {};
 
   try {
     for (const [table, entries] of byTable) {
@@ -212,6 +245,7 @@ async function applyDeletes(
 
       deleted += reported;
       verifiedTables.push(table);
+      manifest[table] = [...ids].map(String).sort();
     }
 
     if (transactional) await db.commit!();
@@ -233,7 +267,7 @@ async function applyDeletes(
     );
   }
 
-  return { deleted, verifiedTables };
+  return { deleted, verifiedTables, manifest };
 }
 
 export interface VerifiedSweepResult extends RetentionSweepResult {
@@ -241,6 +275,10 @@ export interface VerifiedSweepResult extends RetentionSweepResult {
   deletionVerified: boolean;
   /** Tables whose planned batch was deleted and then confirmed gone. */
   verifiedTables: string[];
+  /** Exact ids deleted per table (empty on a dry run). */
+  deletionManifest: DeletionManifest;
+  /** SHA-256 of the canonical manifest, or null when nothing was deleted. */
+  manifestDigest: string | null;
 }
 
 export interface SweepOutcome {
@@ -273,7 +311,7 @@ export async function runRetentionSweep(
   }
 
   const outcome: ApplyOutcome = dryRun
-    ? { deleted: 0, verifiedTables: [] }
+    ? { deleted: 0, verifiedTables: [], manifest: {} }
     : await applyDeletes(db, byTable, batchSize);
 
   const result: VerifiedSweepResult = {
@@ -286,6 +324,8 @@ export async function runRetentionSweep(
     summary: plan.summary,
     deletionVerified: !dryRun && outcome.verifiedTables.length === byTable.size,
     verifiedTables: outcome.verifiedTables,
+    deletionManifest: outcome.manifest,
+    manifestDigest: dryRun ? null : digestDeletionManifest(outcome.manifest),
   };
 
   return { plan, result, report: dryRun ? report : formatRetentionReport(plan, outcome.deleted) };

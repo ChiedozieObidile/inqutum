@@ -17,6 +17,14 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { generateInvoiceMemo } from '../utils/memo';
 import type { ImportPlan, PlannedRow } from './import-pipeline';
+import {
+  embedRecordProvenance,
+  ImportProvenanceError,
+  ImportProvenanceVerifier,
+  type ImportProvenanceBundle,
+  type ImportProvenanceManifest,
+  type RecordProvenance,
+} from './import-provenance';
 
 export interface ImportClient {
   query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount?: number | null }>;
@@ -144,6 +152,8 @@ export interface ApplyResult {
   updated: { line: number; id: string; changed: string[] }[];
   skipped: number;
   snapshot: ImportSnapshot;
+  /** Verified cryptographic provenance manifest when provenance was supplied (#461). */
+  provenance?: ImportProvenanceManifest;
 }
 
 export class ImportAbortedError extends Error {
@@ -204,6 +214,23 @@ function rowToSnapshot(record: Record<string, unknown>): Record<string, unknown>
   return before;
 }
 
+export interface ApplyProvenanceOptions {
+  /** Signed provenance bundle produced by `createImportProvenance`. */
+  bundle: ImportProvenanceBundle;
+  /** Verifier backed by a `ProvenanceTrustStore` to authenticate & check the bundle before BEGIN. */
+  verifier: ImportProvenanceVerifier;
+  /** Optional raw source bytes to cross-check `manifest.sourceDigest`. */
+  sourceContent?: string | Uint8Array;
+}
+
+export interface RollbackProvenanceOptions {
+  /** Verifier enforcing rollback signer role (OWNER/MAINTAINER) and manifest integrity (#461). */
+  verifier: ImportProvenanceVerifier;
+  /** When true, refuses to roll back a snapshot that lacks a provenance manifest. */
+  requireProvenance?: boolean;
+  now?: Date;
+}
+
 export interface ApplyOptions {
   source: string;
   now?: () => Date;
@@ -213,6 +240,12 @@ export interface ApplyOptions {
    * is ignored: the import has landed and the caller still gets its snapshot.
    */
   signal?: AbortSignal;
+  /**
+   * Optional cryptographic provenance enforcement (#461). When provided, the
+   * bundle is verified and authorized before opening a DB transaction, and each
+   * written row carries its chained `RecordProvenance` in `metadata._provenance`.
+   */
+  provenance?: ApplyProvenanceOptions;
 }
 
 /**
@@ -247,7 +280,8 @@ async function insertRow(
   client: ImportClient,
   row: PlannedRow,
   source: Required<{ source: string }> | { source: string },
-  now: Date
+  now: Date,
+  recordProvenance?: RecordProvenance
 ): Promise<{ id: string; memo: string; externalId: string | null }> {
   const values = row.invoice;
   if (!values) {
@@ -259,6 +293,9 @@ async function insertRow(
   const id = randomUUID();
   const memo = values.memo ?? generateInvoiceMemo();
   const createdAt = values.createdAt ?? now;
+  const metadata = recordProvenance
+    ? embedRecordProvenance(values.metadata, recordProvenance)
+    : (values.metadata ?? {});
 
   const params: unknown[] = [
     values.sellerPublicKey,
@@ -272,7 +309,7 @@ async function insertRow(
     values.customerName ?? null,
     values.customerEmail ?? null,
     resolveExpiry(values, now).toISOString(),
-    JSON.stringify(values.metadata ?? {}),
+    JSON.stringify(metadata),
     row.externalId,
     createdAt.toISOString(),
   ];
@@ -320,6 +357,18 @@ export async function applyImport(
 
   throwIfCancelled(options.signal);
   const now = options.now?.() ?? new Date();
+
+  let verifiedProvenance: ImportProvenanceBundle | undefined;
+  if (options.provenance) {
+    options.provenance.verifier.verifyBundle(options.provenance.bundle, {
+      operation: 'import',
+      now,
+      expectedSourceContent: options.provenance.sourceContent,
+      expectedRows: plan.rows,
+    });
+    verifiedProvenance = options.provenance.bundle;
+  }
+
   const ownsClient = options.client === undefined;
   const client = options.client ?? (await db.connect());
 
@@ -331,6 +380,7 @@ export async function applyImport(
     created: [],
     updated: [],
     source: options.source,
+    ...(verifiedProvenance ? { provenance: verifiedProvenance.manifest } : {}),
   };
 
   try {
@@ -339,7 +389,8 @@ export async function applyImport(
     for (const row of plan.rows) {
       throwIfCancelled(options.signal);
       if (row.action === 'create') {
-        const inserted = await insertRow(client, row, options, now);
+        const recordProv = verifiedProvenance?.records.get(row.line);
+        const inserted = await insertRow(client, row, options, now, recordProv);
         created.push({ line: row.line, ...inserted });
         snapshot.created.push(inserted);
         continue;
@@ -370,20 +421,34 @@ export async function applyImport(
         expiresAt: 'expires_at',
         metadata: 'metadata',
       };
+      const recordProv = verifiedProvenance?.records.get(row.line);
+      let wroteMetadata = false;
       const changed = Object.entries(row.changes).filter(
         (entry): entry is [string, { from: unknown; to: unknown }] => entry[1] !== undefined
       );
       for (const [field, change] of changed) {
         const column = columnFor[field];
         if (!column) continue;
-        params.push(
-          field === 'metadata'
-            ? JSON.stringify(change.to ?? {})
-            : change.to instanceof Date
+        if (field === 'metadata') {
+          wroteMetadata = true;
+          const nextMeta = (change.to && typeof change.to === 'object' ? change.to : {}) as Record<string, unknown>;
+          params.push(JSON.stringify(recordProv ? embedRecordProvenance(nextMeta, recordProv) : nextMeta));
+        } else {
+          params.push(
+            change.to instanceof Date
               ? (change.to as Date).toISOString()
               : (change.to ?? null)
-        );
+          );
+        }
         sets.push(`${column} = $${params.length}`);
+      }
+      if (recordProv && !wroteMetadata) {
+        const existingMeta =
+          before.metadata && typeof before.metadata === 'object'
+            ? (before.metadata as Record<string, unknown>)
+            : {};
+        params.push(JSON.stringify(embedRecordProvenance(existingMeta, recordProv)));
+        sets.push(`metadata = $${params.length}`);
       }
       if (sets.length === 0) continue;
       sets.push('version = version + 1');
@@ -446,6 +511,22 @@ export async function rollbackImport(
 }> {
   if (snapshot.version !== 1) {
     throw new ImportAbortedError(`unsupported snapshot version ${snapshot.version}`);
+  }
+  if (provenanceOptions) {
+    if (!snapshot.provenance) {
+      if (provenanceOptions.requireProvenance) {
+        throw new ImportProvenanceError(
+          'PROVENANCE_MALFORMED',
+          'Snapshot is missing required cryptographic provenance manifest',
+          400
+        );
+      }
+    } else {
+      provenanceOptions.verifier.verifyManifest(snapshot.provenance, {
+        operation: 'rollback',
+        now: provenanceOptions.now,
+      });
+    }
   }
   if (snapshot.created.length === 0 && snapshot.updated.length === 0) {
     return { restored: 0, deleted: 0 };

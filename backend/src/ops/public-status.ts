@@ -26,6 +26,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { auditStore, type AuditEvent } from '../audit/audit-service';
 import type { Capability, CapabilityDecision, DependencyState } from './dependency-degradation';
 import type { DegradedModeStatus } from './degraded-mode.service';
+import { degradedModeService } from './degraded-mode.service';
 import { EXPIRE_PENDING_INVOICES_JOB } from '../jobs/runtime';
 
 type RecordAudit = (event: Omit<AuditEvent, 'id' | 'timestamp'>) => AuditEvent;
@@ -423,4 +424,12 @@ export function publicStatusHandler(service: PublicStatusService) {
   };
 }
 
-export const publicStatusService = new PublicStatusService();
+/**
+ * Process-wide status service used by the routes, gates and the worker.
+ *
+ * It is wired to the live degraded-mode service so `/api/status` reflects
+ * dependency probes, not just operator declarations. A probe failure is
+ * handled inside `internalStatus` (state stays 'unavailable', never a fake
+ * outage).
+ */
+export const publicStatusService = new PublicStatusService({ dependencies: degradedModeService });
