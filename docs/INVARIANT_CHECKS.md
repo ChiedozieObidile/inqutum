@@ -37,3 +37,10 @@ The State Invariant Verification Engine (`backend/src/domain/state-invariants.ts
 | **Failure Path** | Violations throw `InvariantViolationError` with specific error codes (`CONSERVATION_OF_VALUE_VIOLATED`, `PRIVILEGE_ESCALATION_FORBIDDEN`, `UNDERPAYMENT_SETTLEMENT_REJECTED`). |
 | **Retry Path** | Idempotent duplicate transitions succeed safely without state corruption. |
 | **Authorization Path** | Unprivileged actors and spoofed acceptor attempts are blocked with HTTP 403. |
+
+## Edge Cases, Atomic Rollback & Recovery (#518)
+
+- **Sub-stroop precision & 64-bit overflow**: `parseExactStroops()` rejects decimal strings with `> 7` fractional digits (`SUB_STROOP_PRECISION_REJECTED`) and amounts exceeding `MAX_STELLAR_STROOPS` (`9_223_372_036_854_775_807n`, `STROOP_OVERFLOW_REJECTED`).
+- **Atomic rollback**: `BalanceOwnershipInvariantLedger.executeTransfer()` snapshots balances and fee pools prior to applying debits/credits; any post-mutation conservation or reserve failure restores the snapshot atomically.
+- **Idempotent retries**: Re-submitting an identical transfer with the same `idempotencyKey` returns `{ replayed: true }` with zero double-debit; reusing a key with a mismatched payload fails with `INVARIANT_IDEMPOTENCY_CONFLICT` (HTTP `409`).
+- **Storage audit recovery**: `auditStorageBalanceAndOwnership()` retries transient read failures up to `maxRetries` and flags duplicate `paymentTxHash` settlements, missing `sellerPublicKey` owners, and concurrent `PENDING_ACCEPTANCE` transfers for operator remediation.
