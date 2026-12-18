@@ -1637,7 +1637,13 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
       return res.json({ success: true, data: page, correlationId: req.correlationId });
     } catch (err) {
       if (err instanceof PolicyPreviewError) {
-        return fail(res, req, err.httpStatus, err.code, err.message);
+        return res.status(err.httpStatus).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+          retryGuidance: err.retryGuidance,
+          correlationId: req.correlationId,
+        });
       }
       if (err instanceof PolicySimulationPermissionError || err instanceof PolicySimulationValidationError) {
         const explanation = explainRejection(err, { correlationId: req.correlationId });
