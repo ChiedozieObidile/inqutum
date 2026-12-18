@@ -56,13 +56,21 @@ CREATE TABLE IF NOT EXISTS transactions (
 );
 
 -- Payment Events Log
+-- created_at is TIMESTAMPTZ (timezone-aware) so ordering is correct across
+-- server timezone changes and matches the invoices table convention (#598).
 CREATE TABLE IF NOT EXISTS payment_events (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   invoice_id UUID REFERENCES invoices(id),
   event_type VARCHAR(50) NOT NULL,
   event_data JSONB,
-  created_at TIMESTAMP DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Converge databases created with the original plain TIMESTAMP column:
+-- cast it to TIMESTAMPTZ so all future ordering is timezone-aware (#598).
+ALTER TABLE payment_events
+  ALTER COLUMN created_at TYPE TIMESTAMPTZ
+  USING created_at AT TIME ZONE 'UTC';
 
 -- Background jobs (see docs/JOBS.md): durable queue with retry + dead-letter state.
 CREATE TABLE IF NOT EXISTS jobs (
@@ -168,6 +176,12 @@ CREATE INDEX IF NOT EXISTS idx_invoices_seller_created_at ON invoices(seller_pub
 CREATE INDEX IF NOT EXISTS idx_invoices_pending_expiry ON invoices(expires_at) WHERE status = 'PENDING';
 CREATE INDEX IF NOT EXISTS idx_transactions_tx_hash ON transactions(tx_hash);
 CREATE INDEX IF NOT EXISTS idx_transactions_invoice_id ON transactions(invoice_id);
+
+-- Deterministic ordering for payment event list queries: (invoice_id, created_at ASC, id ASC)
+-- matches the ORDER BY applied by every SELECT on this table so all callers agree
+-- on event sequence regardless of heap insertion order (#598).
+CREATE INDEX IF NOT EXISTS idx_payment_events_invoice_created
+  ON payment_events(invoice_id, created_at ASC, id ASC);
 
 -- Sample view for invoice statistics
 CREATE OR REPLACE VIEW invoice_stats AS
