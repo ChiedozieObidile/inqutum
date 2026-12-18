@@ -21,6 +21,27 @@
 import { Request, Response, NextFunction } from 'express';
 import { performance } from 'perf_hooks';
 import { sanitizeObject } from '../security/redaction';
+import {
+  CORRELATION_ID_HEADER,
+  normalizeCorrelationId,
+  runWithCorrelationContext,
+  getCorrelationId,
+  getCorrelationContext,
+  isValidCorrelationId,
+  generateCorrelationId,
+  createCorrelationHeaders,
+} from './correlation';
+
+export {
+  CORRELATION_ID_HEADER,
+  normalizeCorrelationId,
+  runWithCorrelationContext,
+  getCorrelationId,
+  getCorrelationContext,
+  isValidCorrelationId,
+  generateCorrelationId,
+  createCorrelationHeaders,
+};
 
 // Extend Express Request interface to carry correlationId & startTime
 declare global {
@@ -375,24 +396,27 @@ export const metrics = MetricsRegistry.getInstance();
  */
 export function correlationMiddleware() {
   return (req: Request, res: Response, next: NextFunction) => {
-    const headerCorrelationId = req.header('x-correlation-id') || req.header('x-request-id');
-    const correlationId =
-      headerCorrelationId && headerCorrelationId.trim().length > 0
-        ? headerCorrelationId.trim()
-        : `req-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 8)}`;
+    const rawHeader = req.header('x-correlation-id') ?? req.header('x-request-id');
+    const { correlationId, source } = normalizeCorrelationId(rawHeader, 'req');
 
     req.correlationId = correlationId;
     req.startTime = performance.now();
 
-    res.setHeader('X-Correlation-ID', correlationId);
+    res.setHeader(CORRELATION_ID_HEADER, correlationId);
 
     res.on('finish', () => {
-      const duration = req.startTime ? performance.now() - req.startTime : 0;
       const route = req.route?.path || req.baseUrl || req.path;
       metrics.recordHttpRequest(req.method, route, res.statusCode);
     });
 
-    next();
+    runWithCorrelationContext(
+      {
+        correlationId,
+        source: 'http',
+        incomingAccepted: source === 'incoming',
+      },
+      () => next()
+    );
   };
 }
 
@@ -407,7 +431,7 @@ export async function measureOperation<T>(
   metadata?: Record<string, any>
 ): Promise<T> {
   const start = performance.now();
-  const corrId = correlationId || `op-${Date.now().toString(36)}`;
+  const corrId = correlationId || getCorrelationId() || generateCorrelationId('op');
 
   try {
     const result = await fn();

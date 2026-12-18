@@ -112,6 +112,32 @@ describe('Hidden and archived record authorization — Search Index (#470)', () 
     assert.deepEqual(softDeleted, missing);
   });
 
+  it('hidden records do not leak through searches for their private metadata, and visibility recovery stays scoped to the owner', () => {
+    const hidden = makeInvoice('hidden-private', {
+      customerEmail: 'hidden-customer-unique@example.com',
+      memo: 'hidden-memo-unique',
+      description: 'hidden-description-unique',
+    });
+    index.indexInvoice(hidden, 'REVOKED');
+
+    const privateTerms = [
+      hidden.id,
+      hidden.customerEmail!,
+      hidden.memo,
+      hidden.description!,
+    ];
+    for (const actor of [admin, ownerA, sellerB, viewer, anonymous]) {
+      for (const term of privateTerms) {
+        assert.deepEqual(index.search(term, actor), []);
+      }
+    }
+
+    // Recovery restores access only to the owner's confidential record; other actors remain denied.
+    assert.equal(index.setVisibility(hidden.id, 'CONFIDENTIAL'), true);
+    assert.equal(index.search(hidden.customerEmail!, ownerA).length, 1);
+    assert.deepEqual(index.search(hidden.customerEmail!, sellerB), []);
+  });
+
   it('retry path: visibility revocation and restoration take effect immediately on retried queries', () => {
     assert.equal(index.search('conf-archived', ownerA).length, 1);
 

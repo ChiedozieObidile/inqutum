@@ -229,6 +229,73 @@ export class InvoiceService {
   }
 
   /**
+   * Apply a merged editable-field delta to a PENDING invoice (#522).
+   * Only non-financial columns are ever set here; settlement columns are
+   * untouchable by construction (the resolver rejects them first).
+   */
+  async updateInvoice(
+    invoiceId: string,
+    changes: Partial<{
+      description: string | undefined;
+      customerName: string | undefined;
+      customerEmail: string | undefined;
+      sellerName: string | undefined;
+      sellerEmail: string | undefined;
+      metadata: unknown;
+      expiresAt: Date;
+    }>,
+    expectedVersion?: number
+  ): Promise<Invoice> {
+    await this.markExpiredInvoices();
+
+    const editable = ['description', 'customerName', 'customerEmail', 'sellerName', 'sellerEmail', 'metadata', 'expiresAt'] as const;
+    const set: string[] = [];
+    const params: any[] = [];
+    for (const field of editable) {
+      if (changes && Object.prototype.hasOwnProperty.call(changes, field)) {
+        params.push(
+          field === 'expiresAt' ? (changes.expiresAt as Date).toISOString()
+            : field === 'metadata' ? JSON.stringify(changes.metadata ?? null)
+              : (changes as any)[field] ?? null
+        );
+        const column = { description: 'description', customerName: 'customer_name', customerEmail: 'customer_email', sellerName: 'seller_name', sellerEmail: 'seller_email', metadata: 'metadata', expiresAt: 'expires_at' }[field];
+        set.push(`${column} = $${params.length}`);
+      }
+    }
+    if (set.length === 0) {
+      const existing = await this.getInvoiceById(invoiceId);
+      if (!existing) throw new Error('Invoice not found or already processed');
+      return existing;
+    }
+
+    params.push(invoiceId);
+    const idParam = params.length;
+    const versionClause = expectedVersion !== undefined ? ` AND version = $${params.length + 1}` : '';
+    if (expectedVersion !== undefined) params.push(expectedVersion);
+    const query = `
+      UPDATE invoices
+      SET ${set.join(', ')}, version = version + 1
+      WHERE id = $${idParam} AND status = 'PENDING'${versionClause}
+      RETURNING *
+    `;
+
+    const result = await this.db.query(query, params);
+    if (result.rows.length === 0) {
+      if (expectedVersion !== undefined) {
+        const check = await this.db.query('SELECT version, status FROM invoices WHERE id = $1', [invoiceId]);
+        if (check.rows.length > 0) {
+          if (check.rows[0].version !== expectedVersion) {
+            throw new ConflictError(check.rows[0].version, expectedVersion);
+          }
+          throw new Error(`Invoice is in terminal status '${check.rows[0].status}'`);
+        }
+      }
+      throw new Error('Invoice not found or already processed');
+    }
+    return this.mapRowToInvoice(result.rows[0]);
+  }
+
+  /**
    * Cancel an invoice
    */
   async cancelInvoice(invoiceId: string, expectedVersion?: number): Promise<Invoice> {

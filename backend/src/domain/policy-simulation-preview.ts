@@ -58,8 +58,39 @@ const MIN_CURSOR_SECRET_LENGTH = 32;
 // Error types
 // ---------------------------------------------------------------------------
 
+export interface PolicyFieldDiff {
+  field: string;
+  previous: unknown;
+  proposed: unknown;
+}
+
+export interface PolicyPreviewRetryGuidance {
+  retryable: boolean;
+  action: 'RESTART_FROM_FIRST_PAGE' | 'FIX_REQUEST' | 'CONFIGURE_CURSOR_SECRET';
+  reason: string;
+}
+
+function defaultRetryGuidance(
+  code: 'INVALID_PREVIEW_REQUEST' | 'INVALID_PREVIEW_CURSOR' | 'PREVIEW_STORAGE_UNAVAILABLE',
+  message: string,
+): PolicyPreviewRetryGuidance {
+  if (code === 'INVALID_PREVIEW_CURSOR') {
+    return {
+      retryable: true,
+      action: 'RESTART_FROM_FIRST_PAGE',
+      reason: message,
+    };
+  }
+  return {
+    retryable: false,
+    action: 'FIX_REQUEST',
+    reason: message,
+  };
+}
+
 export class PolicyPreviewError extends Error {
   readonly httpStatus: number;
+  readonly retryGuidance: PolicyPreviewRetryGuidance;
 
   constructor(
     public readonly code:
@@ -68,10 +99,12 @@ export class PolicyPreviewError extends Error {
       | 'PREVIEW_STORAGE_UNAVAILABLE',
     message: string,
     httpStatus = 400,
+    retryGuidance?: PolicyPreviewRetryGuidance,
   ) {
     super(message);
     this.name = 'PolicyPreviewError';
     this.httpStatus = httpStatus;
+    this.retryGuidance = retryGuidance ?? defaultRetryGuidance(code, message);
   }
 }
 
@@ -213,6 +246,8 @@ export interface PolicySimulationSummary {
   riskWarnings: MaintainerPolicySimulationResult['riskWarnings'];
   expectedSideEffects: MaintainerPolicySimulationResult['expectedSideEffects'];
   rollbackConstraints: MaintainerPolicySimulationResult['rollbackConstraints'];
+  /** Changed policy fields comparing current vs proposed policy for rollback reference. */
+  policyDiff: PolicyFieldDiff[];
   /** All affected workflows (not paginated; typically small). */
   affectedWorkflows: AffectedWorkflowPreview[];
   /** All affected sellers (not paginated; typically small). */
@@ -236,6 +271,61 @@ export interface PolicySimulationPreviewPage {
 // ---------------------------------------------------------------------------
 // Core function
 // ---------------------------------------------------------------------------
+
+function computePolicyDiff(
+  current: BusinessPolicy,
+  proposed: BusinessPolicy,
+  rawProposed: unknown,
+): PolicyFieldDiff[] {
+  const diffs: PolicyFieldDiff[] = [];
+  const numericFields = [
+    'minAmount',
+    'maxAmount',
+    'minExpiryDays',
+    'maxExpiryDays',
+    'defaultExpiryDays',
+  ] as const;
+
+  for (const field of numericFields) {
+    if (current.invoice[field] !== proposed.invoice[field]) {
+      diffs.push({
+        field: `invoice.${field}`,
+        previous: current.invoice[field],
+        proposed: proposed.invoice[field],
+      });
+    }
+  }
+
+  const prevAssets = [...current.invoice.allowedAssets].map((a) => a.toUpperCase()).sort();
+  const nextAssets = [...proposed.invoice.allowedAssets].map((a) => a.toUpperCase()).sort();
+  if (JSON.stringify(prevAssets) !== JSON.stringify(nextAssets)) {
+    diffs.push({
+      field: 'invoice.allowedAssets',
+      previous: [...current.invoice.allowedAssets],
+      proposed: [...proposed.invoice.allowedAssets],
+    });
+  }
+
+  if (rawProposed && typeof rawProposed === 'object' && !Array.isArray(rawProposed)) {
+    const raw = rawProposed as Record<string, unknown>;
+    if (raw.maxRetryAttempts !== undefined) {
+      diffs.push({
+        field: 'workflow.maxRetryAttempts',
+        previous: null,
+        proposed: raw.maxRetryAttempts,
+      });
+    }
+    if (raw.maxPendingInvoicesPerSeller !== undefined) {
+      diffs.push({
+        field: 'seller.maxPendingInvoicesPerSeller',
+        previous: null,
+        proposed: raw.maxPendingInvoicesPerSeller,
+      });
+    }
+  }
+
+  return diffs;
+}
 
 /**
  * Runs a maintainer policy simulation and returns a single paginated page of
@@ -302,6 +392,12 @@ export function runPolicySimulationPreview(
       throw new PolicyPreviewError(
         'INVALID_PREVIEW_CURSOR',
         'Cursor-based pagination requires a cursorSecret of at least 32 characters',
+        400,
+        {
+          retryable: false,
+          action: 'CONFIGURE_CURSOR_SECRET',
+          reason: 'Configure POLICY_PREVIEW_CURSOR_SECRET (32+ characters) to enable cursor pagination',
+        },
       );
     }
     offset = decodePreviewCursor(request.cursor, proposalDigest, dataDigest, cursorSecret!);
@@ -336,6 +432,7 @@ export function runPolicySimulationPreview(
     riskWarnings: full.riskWarnings,
     expectedSideEffects: full.expectedSideEffects,
     rollbackConstraints: full.rollbackConstraints,
+    policyDiff: computePolicyDiff(full.currentPolicy, full.proposedPolicy, request.proposedPolicy),
     affectedWorkflows: full.examples.affectedWorkflows,
     affectedSellers: full.examples.affectedUsers,
   };

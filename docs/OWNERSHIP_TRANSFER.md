@@ -70,6 +70,11 @@ Instantaneous single-step ownership reassignment exposes accounts and organizati
 
 ---
 
-## Complexity Analysis
-- **Time Complexity**: $O(1)$ for initiate, accept, cancel, reject, and lookup operations.
+## Complexity Analysis & Hardening Semantics (#538)
+- **Boundary-Inclusive Expiry**: A transfer expires whenever `now >= expiresAt` across `acceptTransfer`, `cancelTransfer`, `rejectTransfer`, `getTransfer`, `listTransfers`, and `expirePendingTransfers()`. Expired transfers cannot be cancelled or rejected (`OwnershipTransferExpiredError`, HTTP `410`).
+- **Stale-Owner Guard**: Before committing acceptance, `acceptTransfer` verifies the registered resource owner still matches `transfer.currentOwnerId`, failing closed (`403 UnauthorizedTransferError`) if ownership changed out-of-band.
+- **Idempotent Acceptance**: Passing `idempotencyKey` (or `Idempotency-Key` header on `POST /api/ops/ownership-transfers/:id/accept`) safely replays the accepted transfer record without duplicating audit entries; reusing the key for a different transfer or acceptor fails with `409 InvalidTransferStateError`.
+- **Bulk Expiry Sweep**: `OwnershipTransferService.expirePendingTransfers()` transitions all overdue pending transfers to `EXPIRED` and releases their resource locks.
+- **Rollback / Re-Transfer**: Because role reassignment is atomic, rolling back an accepted transfer requires initiating a new two-step transfer from the new owner back to the prior owner (who retains `ADMIN` access by default).
+- **Time Complexity**: $O(1)$ for initiate, accept, cancel, reject, and lookup operations; $O(P)$ for bulk sweep over pending locks.
 - **Space Complexity**: $O(T)$ where $T$ is the number of transfer records.

@@ -154,3 +154,4 @@ export function createJobStore(pool?: ConstructorParameters<typeof PostgresJobSt
 }
 
 export * from './backpressure';
+export * from './bounded-concurrency';

@@ -17,6 +17,12 @@
 
 import { BlockList, isIP } from 'node:net';
 import { promises as dns } from 'node:dns';
+import * as StellarSdk from '@stellar/stellar-sdk';
+import {
+  NATIVE_ASSET_CODE,
+  formatAssetIdentity,
+  resolveInvoiceAsset,
+} from '../utils/asset-helpers';
 
 export type AllowListCode =
   | 'URL_INVALID'
@@ -26,16 +32,31 @@ export type AllowListCode =
   | 'URL_HOST_NOT_ALLOWED'
   | 'DESTINATION_UNRESOLVABLE'
   | 'DESTINATION_NOT_PUBLIC'
+  | 'STELLAR_DESTINATION_INVALID'
+  | 'STELLAR_DESTINATION_NOT_ALLOWED'
+  | 'EMAIL_DESTINATION_INVALID'
+  | 'EMAIL_DESTINATION_NOT_ALLOWED'
   | 'FILE_NOT_REGULAR'
   | 'FILE_TYPE_NOT_ALLOWED'
   | 'FILE_TOO_LARGE'
   | 'FILE_NOT_TEXT'
-  | 'FILE_CONTENT_MISMATCH';
+  | 'FILE_CONTENT_MISMATCH'
+  | 'CONTENT_TYPE_NOT_ALLOWED'
+  | 'CONTENT_CHARSET_NOT_ALLOWED'
+  | 'CONTENT_TOO_LARGE'
+  | 'CONTENT_DEPTH_EXCEEDED'
+  | 'CONTENT_FIELD_NOT_ALLOWED'
+  | 'CONTENT_CHARACTER_NOT_ALLOWED'
+  | 'ALLOW_LIST_POLICY_INVALID'
+  | 'ALLOW_LIST_AUTHORIZATION_DENIED';
 
 export class AllowListViolation extends Error {
-  constructor(readonly code: AllowListCode, message: string) {
+  readonly httpStatus: number;
+
+  constructor(readonly code: AllowListCode, message: string, httpStatus = 400) {
     super(message);
     this.name = 'AllowListViolation';
+    this.httpStatus = httpStatus;
   }
 }
 
@@ -138,14 +159,88 @@ for (const [network, prefix] of [
 }
 
 /**
+ * Parse a valid IPv6 address string into 8 16-bit unsigned integers. O(1).
+ * Handles `::` zero-compression and trailing dotted-quad IPv4 form.
+ */
+function parseIpv6Groups(address: string): number[] | null {
+  const lower = address.toLowerCase();
+  const zoneIdx = lower.indexOf('%');
+  const clean = zoneIdx === -1 ? lower : lower.slice(0, zoneIdx);
+
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+
+  const parseSide = (part: string): number[] | null => {
+    if (part === '') return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const octets = tok.split('.');
+        if (octets.length !== 4) return null;
+        const nums = octets.map((o) => Number(o));
+        if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+        out.push((nums[0]! << 8) | nums[1]!, (nums[2]! << 8) | nums[3]!);
+      } else {
+        const val = parseInt(tok, 16);
+        if (!Number.isInteger(val) || val < 0 || val > 0xffff) return null;
+        out.push(val);
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0]!);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseSide(halves[1]!);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function groupsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+/**
  * True only for a syntactically valid, globally routable IP address. BlockList
  * matches IPv4-mapped IPv6 (`::ffff:10.0.0.1`, `::ffff:a00:1`) against the IPv4
- * rules itself. O(1).
+ * rules itself. Additionally inspects NAT64 well-known prefix (`64:ff9b::/96`,
+ * RFC 6052) and 6to4 (`2002::/16`) so embedded non-public IPv4 addresses cannot
+ * bypass SSRF protections (#475). O(1) time and space.
  */
 export function isPublicAddress(address: string): boolean {
   const family = isIP(address);
   if (family === 0) return false;
-  return !NON_PUBLIC.check(address, family === 4 ? 'ipv4' : 'ipv6');
+  if (NON_PUBLIC.check(address, family === 4 ? 'ipv4' : 'ipv6')) {
+    return false;
+  }
+  if (family === 6) {
+    const groups = parseIpv6Groups(address);
+    if (!groups) return false;
+    // NAT64 well-known prefix 64:ff9b::/96 -> embedded IPv4 in groups[6..7]
+    if (
+      groups[0] === 0x0064 &&
+      groups[1] === 0xff9b &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0
+    ) {
+      return isPublicAddress(groupsToIpv4(groups[6]!, groups[7]!));
+    }
+    // 6to4 2002::/16 -> embedded IPv4 in groups[1..2]
+    if (groups[0] === 0x2002) {
+      return isPublicAddress(groupsToIpv4(groups[1]!, groups[2]!));
+    }
+  }
+  return true;
 }
 
 export type AddressLookup = (hostname: string) => Promise<Array<{ address: string }>>;
@@ -241,4 +336,587 @@ export function checkImportFileContent(encoding: 'csv' | 'ndjson', bytes: Uint8A
     throw new AllowListViolation('FILE_CONTENT_MISMATCH', 'A .csv file must start with a header row, not JSON');
   }
   return { encoding, text };
+}
+
+// ── Strict Destination & Content Allow-Lists (#475) ───────────────────────
+
+/**
+ * Compiled O(1)/O(L) host allow-list where L is DNS label count (<= 127),
+ * independent of the number of allow-list entries H.
+ * Rejects unsafe wildcards (`*`, `*.com`, single-label suffixes).
+ */
+export class CompiledHostAllowList {
+  private readonly exactHosts = new Set<string>();
+  private readonly wildcardSuffixes = new Set<string>();
+
+  constructor(entries: readonly string[]) {
+    for (const raw of entries) {
+      const rule = stripTrailingDot(raw.trim().toLowerCase());
+      if (!rule) {
+        throw new AllowListViolation('ALLOW_LIST_POLICY_INVALID', 'Allow-list host entry must not be empty');
+      }
+      if (rule === '*' || rule === '*.*') {
+        throw new AllowListViolation('ALLOW_LIST_POLICY_INVALID', `Overly broad wildcard "${raw}" is not allowed`);
+      }
+      if (rule.startsWith('*.')) {
+        const suffix = rule.slice(2);
+        // Require at least two labels after `*.` (e.g. `*.example.com`, never `*.com`)
+        if (!suffix || suffix.includes('*') || suffix.split('.').length < 2) {
+          throw new AllowListViolation(
+            'ALLOW_LIST_POLICY_INVALID',
+            `Wildcard host rule "${raw}" must specify at least a two-label domain suffix`
+          );
+        }
+        this.wildcardSuffixes.add(suffix);
+      } else {
+        if (rule.includes('*')) {
+          throw new AllowListViolation(
+            'ALLOW_LIST_POLICY_INVALID',
+            `Invalid wildcard placement in host rule "${raw}"`
+          );
+        }
+        this.exactHosts.add(rule);
+      }
+    }
+  }
+
+  /**
+   * Matches hostname in O(L) time (L = label count), O(1) space.
+   */
+  matches(hostname: string): boolean {
+    const normalized = stripTrailingDot(hostname.trim().toLowerCase());
+    if (!normalized) return false;
+    if (this.exactHosts.has(normalized)) return true;
+
+    let dotIdx = normalized.indexOf('.');
+    while (dotIdx !== -1) {
+      const suffix = normalized.slice(dotIdx + 1);
+      if (this.wildcardSuffixes.has(suffix)) return true;
+      dotIdx = normalized.indexOf('.', dotIdx + 1);
+    }
+    return false;
+  }
+
+  get size(): number {
+    return this.exactHosts.size + this.wildcardSuffixes.size;
+  }
+}
+
+export interface PinnedDestinationOptions {
+  policy: OutboundUrlPolicy;
+  lookup?: AddressLookup;
+  /** Retry attempts for transient DNS resolution errors (default 2). Non-public IPs never retry. */
+  maxDnsAttempts?: number;
+  baseRetryDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface PinnedDestination {
+  url: URL;
+  hostname: string;
+  pinnedAddress: string;
+  resolvedAddresses: readonly string[];
+  hostHeader: string;
+  attempts: number;
+}
+
+/**
+ * Validates an outbound URL against the allow-list and resolves DNS to public
+ * IP addresses with bounded retry for transient DNS failures. Returns a pinned
+ * IP + Host header so HTTP clients avoid DNS rebinding TOCTOU races (#475).
+ */
+export async function resolvePinnedDestination(
+  value: unknown,
+  options: PinnedDestinationOptions
+): Promise<PinnedDestination> {
+  const url = checkOutboundUrl(value, options.policy);
+  const maxAttempts = Math.max(1, options.maxDnsAttempts ?? 2);
+  const baseDelay = Math.max(0, options.baseRetryDelayMs ?? 50);
+  const sleep =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  let lastError: AllowListViolation | undefined;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const addresses = await checkPublicDestination(url.hostname, options.lookup);
+      return {
+        url,
+        hostname: stripTrailingDot(url.hostname),
+        pinnedAddress: addresses[0]!,
+        resolvedAddresses: addresses,
+        hostHeader: url.host,
+        attempts: attempt,
+      };
+    } catch (error) {
+      if (error instanceof AllowListViolation && error.code === 'DESTINATION_UNRESOLVABLE') {
+        lastError = error;
+        if (attempt < maxAttempts && baseDelay > 0) {
+          await sleep(baseDelay * Math.pow(2, attempt - 1));
+        }
+        continue;
+      }
+      // DESTINATION_NOT_PUBLIC and any other violation fail closed immediately (no retry)
+      throw error;
+    }
+  }
+  throw lastError!;
+}
+
+export interface StellarDestinationPolicy {
+  /** Default-deny allow-list of permitted Stellar G... public keys. */
+  allowedAccounts: readonly string[];
+  /** Optional allow-list of assets (`XLM` or `CODE:ISSUER`). */
+  allowedAssets?: readonly string[];
+}
+
+const STELLAR_ASSET_CODE_RE = /^[A-Za-z0-9]{1,12}$/;
+
+/**
+ * Validates a Stellar destination account using Stellar StrKey Ed25519
+ * checksum verification (SEP-23) and enforces a strict default-deny allow-list.
+ *
+ * Asset codes are strictly case-sensitive per Stellar protocol (1-12 ASCII
+ * alphanumeric), and credit assets named `XLM` with an issuer are NEVER
+ * conflated with native `XLM` (reuses `resolveInvoiceAsset` from asset-helpers).
+ */
+export function checkStellarDestination(
+  account: unknown,
+  policy: StellarDestinationPolicy,
+  asset?: { code: string; issuer?: string | null }
+): string {
+  if (typeof account !== 'string' || !StellarSdk.StrKey.isValidEd25519PublicKey(account.trim())) {
+    throw new AllowListViolation(
+      'STELLAR_DESTINATION_INVALID',
+      'Stellar destination must be a valid StrKey Ed25519 public key (G...)'
+    );
+  }
+  const normalized = account.trim();
+  const allowedSet = new Set(policy.allowedAccounts.map((a) => a.trim()));
+  if (!allowedSet.has(normalized)) {
+    throw new AllowListViolation(
+      'STELLAR_DESTINATION_NOT_ALLOWED',
+      `Stellar destination ${normalized} is not on the destination allow-list`,
+      403
+    );
+  }
+
+  if (asset) {
+    const rawCode = typeof asset.code === 'string' ? asset.code.trim() : '';
+    const rawIssuer = typeof asset.issuer === 'string' ? asset.issuer.trim() : '';
+    if (!STELLAR_ASSET_CODE_RE.test(rawCode)) {
+      throw new AllowListViolation(
+        'STELLAR_DESTINATION_INVALID',
+        `Invalid Stellar asset code "${rawCode}"; must be 1-12 ASCII alphanumeric characters`
+      );
+    }
+    const resolved = resolveInvoiceAsset({ assetCode: rawCode, assetIssuer: rawIssuer || undefined });
+    if (resolved.kind === 'unpinned') {
+      throw new AllowListViolation(
+        'STELLAR_DESTINATION_INVALID',
+        `Credit asset "${rawCode}" requires a valid StrKey Ed25519 issuer public key`
+      );
+    }
+    if (resolved.kind === 'credit' && !StellarSdk.StrKey.isValidEd25519PublicKey(resolved.issuer)) {
+      throw new AllowListViolation(
+        'STELLAR_DESTINATION_INVALID',
+        `Asset "${rawCode}" issuer must be a valid StrKey Ed25519 public key (G...)`
+      );
+    }
+    if (policy.allowedAssets) {
+      const assetKey = formatAssetIdentity(resolved);
+      const allowedAssets = new Set(policy.allowedAssets.map((a) => a.trim()));
+      if (!allowedAssets.has(assetKey)) {
+        throw new AllowListViolation(
+          'STELLAR_DESTINATION_NOT_ALLOWED',
+          `Stellar asset "${assetKey}" is not on the destination allow-list`,
+          403
+        );
+      }
+    }
+  }
+
+  return normalized;
+}
+
+export interface EmailDestinationPolicy {
+  /** Default-deny recipient domains (`example.com` or `*.partner.example`). */
+  allowedDomains: readonly string[];
+}
+
+const SIMPLE_EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)$/;
+
+/**
+ * Validates an email recipient against CRLF injection and a strict default-deny
+ * domain allow-list. O(L) in domain labels.
+ */
+export function checkEmailDestination(recipient: unknown, policy: EmailDestinationPolicy): string {
+  if (typeof recipient !== 'string') {
+    throw new AllowListViolation('EMAIL_DESTINATION_INVALID', 'Email recipient must be a string');
+  }
+  const trimmed = recipient.trim();
+  if (!trimmed || trimmed.length > 320 || /[\r\n\u0000-\u001F\u007F]/.test(trimmed)) {
+    throw new AllowListViolation('EMAIL_DESTINATION_INVALID', 'Email recipient contains invalid characters');
+  }
+  const match = SIMPLE_EMAIL_RE.exec(trimmed);
+  if (!match) {
+    throw new AllowListViolation('EMAIL_DESTINATION_INVALID', 'Email recipient is malformed');
+  }
+  const domain = match[1]!.toLowerCase();
+  const matcher = new CompiledHostAllowList(policy.allowedDomains);
+  if (!matcher.matches(domain)) {
+    throw new AllowListViolation(
+      'EMAIL_DESTINATION_NOT_ALLOWED',
+      `Email recipient domain "${domain}" is not on the destination allow-list`,
+      403
+    );
+  }
+  return trimmed;
+}
+
+// ── Strict Content Allow-Lists (#475) ─────────────────────────────────────
+
+export const DEFAULT_ALLOWED_CONTENT_TYPES: readonly string[] = [
+  'application/json',
+  'text/csv',
+  'application/x-ndjson',
+  'text/plain',
+];
+
+export interface ContentTypePolicy {
+  allowedTypes: readonly string[];
+  /** Permitted charsets when a charset parameter is specified (default `['utf-8']`). */
+  allowedCharsets?: readonly string[];
+}
+
+/**
+ * Enforces a strict default-deny MIME Content-Type allow-list with charset check.
+ * Rejects wildcards (`*/*`), missing headers, and disallowed charsets. O(1).
+ */
+export function checkContentType(
+  headerValue: unknown,
+  policy: ContentTypePolicy = { allowedTypes: DEFAULT_ALLOWED_CONTENT_TYPES }
+): { mediaType: string; charset: string | null } {
+  if (typeof headerValue !== 'string' || headerValue.trim() === '') {
+    throw new AllowListViolation('CONTENT_TYPE_NOT_ALLOWED', 'Content-Type header is required');
+  }
+  const parts = headerValue.split(';').map((p) => p.trim());
+  const mediaType = (parts[0] ?? '').toLowerCase();
+  if (!mediaType || mediaType.includes('*') || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mediaType)) {
+    throw new AllowListViolation('CONTENT_TYPE_NOT_ALLOWED', `Malformed or wildcard Content-Type "${headerValue}"`);
+  }
+
+  const allowedSet = new Set(policy.allowedTypes.map((t) => t.trim().toLowerCase()));
+  if (!allowedSet.has(mediaType)) {
+    throw new AllowListViolation(
+      'CONTENT_TYPE_NOT_ALLOWED',
+      `Content-Type "${mediaType}" is not on the content allow-list`,
+      415
+    );
+  }
+
+  let charset: string | null = null;
+  for (let i = 1; i < parts.length; i += 1) {
+    const param = parts[i]!;
+    const eq = param.indexOf('=');
+    if (eq === -1) continue;
+    const key = param.slice(0, eq).trim().toLowerCase();
+    if (key === 'charset') {
+      charset = param.slice(eq + 1).trim().replace(/^"|"$/g, '').toLowerCase();
+      const allowedCharsets = new Set((policy.allowedCharsets ?? ['utf-8', 'utf8']).map((c) => c.toLowerCase()));
+      if (!allowedCharsets.has(charset)) {
+        throw new AllowListViolation(
+          'CONTENT_CHARSET_NOT_ALLOWED',
+          `Charset "${charset}" is not allowed; use utf-8`,
+          415
+        );
+      }
+    }
+  }
+
+  return { mediaType, charset };
+}
+
+export interface ContentAllowListPolicy {
+  /** Maximum UTF-8 byte size of serialized content (default 64 KiB). */
+  maxBytes?: number;
+  /** Maximum object/array nesting depth (default 6). */
+  maxDepth?: number;
+  /** Default-deny top-level/nested object field names when validating structured payloads. */
+  allowedFields?: readonly string[];
+  /** Permit newlines/tabs in string values (default false). */
+  allowMultiline?: boolean;
+  /** Reject active HTML tags and template delimiters (default true). */
+  rejectActiveMarkup?: boolean;
+}
+
+const DISALLOWED_SINGLELINE_CTRL = /[\u0000-\u001F\u007F-\u009F]/;
+const DISALLOWED_MULTILINE_CTRL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+const DISALLOWED_BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/;
+const DISALLOWED_ACTIVE_MARKUP = /<[a-zA-Z/!?][^>]*>?|<!--|(?:\{\{|\}\}|\$\{|<%(?:=|-)?|%>)/;
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Validates untrusted string or structured object content against strict
+ * default-deny size, nesting depth, allowed field names, and safe character rules.
+ *
+ * Complexity: O(N) linear single-pass in serialized bytes/nodes, O(D) stack depth.
+ */
+export function checkAllowedContent(value: unknown, policy: ContentAllowListPolicy = {}): void {
+  const maxBytes = policy.maxBytes ?? 64 * 1024;
+  const maxDepth = policy.maxDepth ?? 6;
+  const allowMultiline = policy.allowMultiline ?? false;
+  const rejectActiveMarkup = policy.rejectActiveMarkup ?? true;
+  const allowedFieldSet = policy.allowedFields ? new Set(policy.allowedFields) : null;
+
+  let serializedBytes: number;
+  try {
+    serializedBytes =
+      typeof value === 'string'
+        ? Buffer.byteLength(value, 'utf8')
+        : Buffer.byteLength(JSON.stringify(value ?? null), 'utf8');
+  } catch {
+    throw new AllowListViolation(
+      'CONTENT_CHARACTER_NOT_ALLOWED',
+      'Content cannot be serialized (circular or unsupported value)'
+    );
+  }
+  if (serializedBytes > maxBytes) {
+    throw new AllowListViolation(
+      'CONTENT_TOO_LARGE',
+      `Content size ${serializedBytes} bytes exceeds maximum allowed ${maxBytes} bytes`,
+      413
+    );
+  }
+
+  const ctrlPattern = allowMultiline ? DISALLOWED_MULTILINE_CTRL : DISALLOWED_SINGLELINE_CTRL;
+
+  const inspect = (node: unknown, depth: number): void => {
+    if (depth > maxDepth) {
+      throw new AllowListViolation(
+        'CONTENT_DEPTH_EXCEEDED',
+        `Content nesting depth exceeds maximum allowed depth of ${maxDepth}`
+      );
+    }
+    if (typeof node === 'string') {
+      if (ctrlPattern.test(node) || DISALLOWED_BIDI.test(node)) {
+        throw new AllowListViolation(
+          'CONTENT_CHARACTER_NOT_ALLOWED',
+          'Content contains disallowed control or bidirectional override characters'
+        );
+      }
+      if (rejectActiveMarkup && DISALLOWED_ACTIVE_MARKUP.test(node)) {
+        throw new AllowListViolation(
+          'CONTENT_CHARACTER_NOT_ALLOWED',
+          'Content contains disallowed HTML markup or template injection delimiters'
+        );
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        inspect(item, depth + 1);
+      }
+      return;
+    }
+    if (node && typeof node === 'object') {
+      for (const key of Object.keys(node as Record<string, unknown>)) {
+        if (FORBIDDEN_PROTO_KEYS.has(key)) {
+          throw new AllowListViolation(
+            'CONTENT_FIELD_NOT_ALLOWED',
+            `Forbidden object key "${key}" is not allowed`
+          );
+        }
+        if (allowedFieldSet && !allowedFieldSet.has(key)) {
+          throw new AllowListViolation(
+            'CONTENT_FIELD_NOT_ALLOWED',
+            `Field "${key}" is not on the content allow-list`
+          );
+        }
+        inspect((node as Record<string, unknown>)[key], depth + 1);
+      }
+    }
+  };
+
+  inspect(value, 0);
+}
+
+// ── Authorized Policy Registry with Atomic Rollback (#475) ────────────────
+
+export type AllowListPolicyRole = 'OWNER' | 'MAINTAINER' | 'USER' | 'VIEWER';
+
+export interface AllowListPolicyActor {
+  actorId: string;
+  role: AllowListPolicyRole;
+}
+
+export interface StrictAllowListPolicy {
+  outboundHosts: readonly string[];
+  stellarAccounts: readonly string[];
+  stellarAssets?: readonly string[];
+  emailDomains: readonly string[];
+  contentTypes: readonly string[];
+  contentRules?: ContentAllowListPolicy;
+}
+
+export interface AllowListPolicyRevision {
+  version: number;
+  updatedAt: string;
+  updatedBy: string;
+  policy: StrictAllowListPolicy;
+}
+
+const POLICY_ADMIN_ROLES: ReadonlySet<AllowListPolicyRole> = new Set(['OWNER', 'MAINTAINER']);
+
+function validateStrictPolicy(policy: StrictAllowListPolicy): void {
+  // Validates host wildcard syntax via CompiledHostAllowList
+  new CompiledHostAllowList(policy.outboundHosts);
+  new CompiledHostAllowList(policy.emailDomains);
+
+  for (const account of policy.stellarAccounts) {
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(account.trim())) {
+      throw new AllowListViolation(
+        'ALLOW_LIST_POLICY_INVALID',
+        `Invalid Stellar StrKey public key in policy: "${account}"`
+      );
+    }
+  }
+  if (policy.stellarAssets) {
+    for (const entry of policy.stellarAssets) {
+      const trimmed = entry.trim();
+      if (trimmed === NATIVE_ASSET_CODE) continue;
+      const parts = trimmed.split(':');
+      if (
+        parts.length !== 2 ||
+        !STELLAR_ASSET_CODE_RE.test(parts[0]!) ||
+        !StellarSdk.StrKey.isValidEd25519PublicKey(parts[1]!)
+      ) {
+        throw new AllowListViolation(
+          'ALLOW_LIST_POLICY_INVALID',
+          `Invalid Stellar asset rule in policy: "${entry}" (expected "XLM" or "CODE:G...")`
+        );
+      }
+    }
+  }
+  for (const ct of policy.contentTypes) {
+    const clean = ct.trim().toLowerCase();
+    if (!clean || clean.includes('*') || !clean.includes('/')) {
+      throw new AllowListViolation(
+        'ALLOW_LIST_POLICY_INVALID',
+        `Invalid or wildcard content type in policy: "${ct}"`
+      );
+    }
+  }
+}
+
+function freezePolicy(policy: StrictAllowListPolicy): StrictAllowListPolicy {
+  return {
+    outboundHosts: [...policy.outboundHosts],
+    stellarAccounts: [...policy.stellarAccounts],
+    ...(policy.stellarAssets ? { stellarAssets: [...policy.stellarAssets] } : {}),
+    emailDomains: [...policy.emailDomains],
+    contentTypes: [...policy.contentTypes],
+    ...(policy.contentRules ? { contentRules: { ...policy.contentRules } } : {}),
+  };
+}
+
+/**
+ * Versioned, authorization-gated policy registry for strict destination and
+ * content allow-lists with O(1) atomic rollback to previous revisions.
+ */
+export class AllowListPolicyRegistry {
+  private readonly history: AllowListPolicyRevision[] = [];
+  private readonly maxHistory: number;
+  private versionCounter = 1;
+
+  constructor(initialPolicy: StrictAllowListPolicy, options: { maxHistory?: number; actorId?: string } = {}) {
+    validateStrictPolicy(initialPolicy);
+    this.maxHistory = Math.max(2, options.maxHistory ?? 20);
+    this.history.push({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      updatedBy: options.actorId ?? 'system-init',
+      policy: freezePolicy(initialPolicy),
+    });
+  }
+
+  current(): AllowListPolicyRevision {
+    return this.history[this.history.length - 1]!;
+  }
+
+  updatePolicy(
+    nextPolicy: StrictAllowListPolicy,
+    actor: AllowListPolicyActor | undefined,
+    now: Date = new Date()
+  ): AllowListPolicyRevision {
+    if (!actor || !actor.actorId || !POLICY_ADMIN_ROLES.has(actor.role)) {
+      throw new AllowListViolation(
+        'ALLOW_LIST_AUTHORIZATION_DENIED',
+        `Role "${actor?.role ?? 'anonymous'}" is not authorized to update allow-list policy`,
+        403
+      );
+    }
+    validateStrictPolicy(nextPolicy);
+
+    this.versionCounter += 1;
+    const rev: AllowListPolicyRevision = {
+      version: this.versionCounter,
+      updatedAt: now.toISOString(),
+      updatedBy: actor.actorId,
+      policy: freezePolicy(nextPolicy),
+    };
+    this.history.push(rev);
+    if (this.history.length > this.maxHistory) {
+      this.history.shift();
+    }
+    return rev;
+  }
+
+  /**
+   * Atomically roll back to the previous revision (O(1)) or a specific retained
+   * version (O(H)), recording a new revision entry for auditability.
+   */
+  rollbackPolicy(
+    actor: AllowListPolicyActor | undefined,
+    targetVersion?: number,
+    now: Date = new Date()
+  ): AllowListPolicyRevision {
+    if (!actor || !actor.actorId || !POLICY_ADMIN_ROLES.has(actor.role)) {
+      throw new AllowListViolation(
+        'ALLOW_LIST_AUTHORIZATION_DENIED',
+        `Role "${actor?.role ?? 'anonymous'}" is not authorized to roll back allow-list policy`,
+        403
+      );
+    }
+    if (this.history.length < 2) {
+      throw new AllowListViolation(
+        'ALLOW_LIST_POLICY_INVALID',
+        'No prior allow-list policy revision available to roll back to'
+      );
+    }
+
+    const target =
+      targetVersion !== undefined
+        ? this.history.find((r) => r.version === targetVersion)
+        : this.history[this.history.length - 2];
+    if (!target) {
+      throw new AllowListViolation(
+        'ALLOW_LIST_POLICY_INVALID',
+        `Policy revision ${targetVersion} was not found in retained history`
+      );
+    }
+
+    this.versionCounter += 1;
+    const restored: AllowListPolicyRevision = {
+      version: this.versionCounter,
+      updatedAt: now.toISOString(),
+      updatedBy: actor.actorId,
+      policy: freezePolicy(target.policy),
+    };
+    this.history.push(restored);
+    if (this.history.length > this.maxHistory) {
+      this.history.shift();
+    }
+    return restored;
+  }
 }

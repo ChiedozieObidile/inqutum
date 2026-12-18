@@ -78,6 +78,10 @@ export interface SecurityEventInvalidationInput {
   ip?: string;
   /** Optional user-agent of the triggering actor. */
   userAgent?: string;
+  /** Optional idempotency key to deduplicate retried invalidation requests. */
+  idempotencyKey?: string;
+  /** Optional caller role; when provided, must be an authorized security/ops role. */
+  actorRole?: string;
 }
 
 export interface InvalidatedSession {
@@ -103,15 +107,18 @@ export interface SecurityEventInvalidationResult {
   capabilitiesRevoked: boolean;
   /** Audit event id written to the trail. */
   auditEventId: string;
+  /** True when this result was served from the idempotency cache on retry. */
+  deduplicated?: boolean;
 }
 
 export class SecurityEventInvalidationError extends Error {
-  readonly httpStatus = 400;
+  readonly httpStatus: number;
   readonly code = 'SECURITY_INVALIDATION_ERROR';
 
-  constructor(message: string) {
+  constructor(message: string, httpStatus = 400) {
     super(message);
     this.name = 'SecurityEventInvalidationError';
+    this.httpStatus = httpStatus;
   }
 }
 
@@ -124,19 +131,41 @@ export interface SecurityEventInvalidatorOptions {
   capabilities: CapabilityTokenService | null;
   audit: MemoryAuditStore;
   now?: () => Date;
+  /** Roles permitted when `input.actorRole` is supplied. */
+  authorizedRoles?: readonly string[];
+  /** Maximum number of failed audit events buffered for retry. */
+  maxPendingAudits?: number;
 }
+
+interface IdempotencyEntry {
+  subjectId: string;
+  kind: SecurityEventKind;
+  result: SecurityEventInvalidationResult;
+}
+
+type PendingAuditPayload = Parameters<MemoryAuditStore['recordEvent']>[0];
+
+const DEFAULT_AUTHORIZED_ROLES = ['admin', 'maintainer', 'security', 'system'] as const;
 
 export class SecurityEventInvalidator {
   private readonly impersonation: ImpersonationService;
   private readonly capabilities: CapabilityTokenService | null;
   private readonly audit: MemoryAuditStore;
   private readonly now: () => Date;
+  private readonly authorizedRoles: Set<string>;
+  private readonly maxPendingAudits: number;
+  private readonly idempotencyCache = new Map<string, IdempotencyEntry>();
+  private readonly pendingAudits: PendingAuditPayload[] = [];
 
   constructor(options: SecurityEventInvalidatorOptions) {
     this.impersonation = options.impersonation;
     this.capabilities = options.capabilities;
     this.audit = options.audit;
     this.now = options.now ?? (() => new Date());
+    this.authorizedRoles = new Set(
+      (options.authorizedRoles ?? DEFAULT_AUTHORIZED_ROLES).map((r) => r.toLowerCase()),
+    );
+    this.maxPendingAudits = options.maxPendingAudits ?? 200;
   }
 
   /**
@@ -168,6 +197,35 @@ export class SecurityEventInvalidator {
       throw new SecurityEventInvalidationError(
         `kind must be one of: ${VALID_KINDS.join(', ')}`,
       );
+    }
+    if (input.actorRole !== undefined) {
+      const normalizedRole = String(input.actorRole).trim().toLowerCase();
+      if (!normalizedRole || !this.authorizedRoles.has(normalizedRole)) {
+        throw new SecurityEventInvalidationError(
+          `Role "${input.actorRole}" is not authorized to invalidate security sessions`,
+          403,
+        );
+      }
+    }
+
+    const idempotencyKey =
+      typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim().length > 0
+        ? input.idempotencyKey.trim()
+        : undefined;
+    if (idempotencyKey) {
+      const cached = this.idempotencyCache.get(idempotencyKey);
+      if (cached) {
+        if (cached.subjectId !== subjectId || cached.kind !== input.kind) {
+          throw new SecurityEventInvalidationError(
+            'idempotencyKey was already used for a different subjectId or security event kind',
+            409,
+          );
+        }
+        return {
+          ...cached.result,
+          deduplicated: true,
+        };
+      }
     }
 
     const invalidatedAt = this.now().toISOString();
@@ -210,43 +268,47 @@ export class SecurityEventInvalidator {
 
     // ── 3. Write audit event ──────────────────────────────────────────────
     let auditEventId = '';
+    const auditPayload: PendingAuditPayload = {
+      // 'MAINTAINER_ACTION' is the closest existing AuditAction for
+      // admin-initiated security operations. Issue #433 adds
+      // 'SECURITY_SESSION_INVALIDATED' as a new AuditAction; until that
+      // migration is applied we use MAINTAINER_ACTION with a discriminating
+      // metadata key so existing consumers are not broken.
+      action: 'MAINTAINER_ACTION',
+      actor: {
+        type: 'maintainer',
+        id: triggeredBy,
+        ip: input.ip,
+        userAgent: input.userAgent,
+      },
+      scope: { entityType: 'system', entityId: subjectId },
+      reason,
+      metadata: {
+        securityEvent: true,
+        kind: input.kind,
+        subjectId,
+        invalidatedSessionCount: invalidatedSessions.length,
+        invalidatedSessionIds: invalidatedSessions.map((s) => s.sessionId),
+        capabilitiesRevoked,
+        invalidatedAt,
+      },
+      correlationId: input.correlationId,
+    };
     try {
-      const event = this.audit.recordEvent({
-        // 'MAINTAINER_ACTION' is the closest existing AuditAction for
-        // admin-initiated security operations. Issue #433 adds
-        // 'SECURITY_SESSION_INVALIDATED' as a new AuditAction; until that
-        // migration is applied we use MAINTAINER_ACTION with a discriminating
-        // metadata key so existing consumers are not broken.
-        action: 'MAINTAINER_ACTION',
-        actor: {
-          type: 'maintainer',
-          id: triggeredBy,
-          ip: input.ip,
-          userAgent: input.userAgent,
-        },
-        scope: { entityType: 'system', entityId: subjectId },
-        reason,
-        metadata: {
-          securityEvent: true,
-          kind: input.kind,
-          subjectId,
-          invalidatedSessionCount: invalidatedSessions.length,
-          invalidatedSessionIds: invalidatedSessions.map((s) => s.sessionId),
-          capabilitiesRevoked,
-          invalidatedAt,
-        },
-        correlationId: input.correlationId,
-      });
+      const event = this.audit.recordEvent(auditPayload);
       auditEventId = event.id;
     } catch {
-      // Audit failures must never block the security action. Log to stderr and
-      // continue — the revocations are already committed.
+      // Audit failures must never block the security action. Buffer for retry
+      // and log to stderr — the revocations are already committed.
+      if (this.pendingAudits.length < this.maxPendingAudits) {
+        this.pendingAudits.push(auditPayload);
+      }
       console.error(
         `[SecurityEventInvalidator] Audit write failed for subject="${subjectId}" kind="${input.kind}"`,
       );
     }
 
-    return {
+    const result: SecurityEventInvalidationResult = {
       invalidatedAt,
       subjectId,
       kind: input.kind,
@@ -255,7 +317,42 @@ export class SecurityEventInvalidator {
       invalidatedSessions,
       capabilitiesRevoked,
       auditEventId,
+      deduplicated: false,
     };
+
+    if (idempotencyKey) {
+      this.idempotencyCache.set(idempotencyKey, {
+        subjectId,
+        kind: input.kind,
+        result,
+      });
+    }
+
+    return result;
+  }
+
+  /** Number of failed audit events waiting to be flushed. */
+  getPendingAuditCount(): number {
+    return this.pendingAudits.length;
+  }
+
+  /**
+   * Attempts to flush any buffered audit events that failed during a transient
+   * audit store outage. Returns the number of events flushed and remaining.
+   */
+  flushPendingAudits(): { flushed: number; remaining: number } {
+    let flushed = 0;
+    while (this.pendingAudits.length > 0) {
+      const next = this.pendingAudits[0];
+      try {
+        this.audit.recordEvent(next);
+        this.pendingAudits.shift();
+        flushed++;
+      } catch {
+        break;
+      }
+    }
+    return { flushed, remaining: this.pendingAudits.length };
   }
 
   /**
