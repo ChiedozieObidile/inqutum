@@ -10,7 +10,7 @@
  * All generated fixtures are pure, self-contained, and deterministic.
  */
 
-import { randomBytes, createHash } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type {
   ExpectedPayment,
   HorizonOperationLike,
@@ -19,10 +19,46 @@ import type {
 } from '../services/payment-verification';
 import type { Job, RetryPolicy } from '../jobs/job-types';
 import { DEFAULT_RETRY_POLICY } from '../jobs/job-types';
-import type { MaintainerIntent, IntentReceipt } from '../ops/maintainer-approval';
-import { canonicalJson } from '../ops/maintainer-approval';
 import { signWebhookPayload } from '../webhooks/webhook-verification';
 import type { AuditEvent } from '../audit/audit-service';
+
+export const DEFAULT_FIXTURE_EPOCH_MS = Date.parse('2026-10-01T12:00:00.000Z');
+
+export interface FixtureMaintainerIntent {
+  id: string;
+  action: string;
+  target: string;
+  reason: string;
+  requestedBy: string;
+  approvedBy: string | null;
+  params: Record<string, unknown>;
+  paramsHash: string;
+  confirmationPhrase: string;
+  createdAt: string;
+  expiresAt: string;
+  status: 'pending' | 'approved' | 'executed' | 'expired' | 'rejected';
+  risk: { score: number; level: string } | null;
+  signature: string;
+}
+
+export interface FixtureIntentReceipt {
+  id: string;
+  intentId: string;
+  outcome: 'succeeded' | 'failed';
+  approvedBy: string | null;
+}
+
+export function canonicalFixtureJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalFixtureJson(v)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalFixtureJson(obj[k])}`).join(',')}}`;
+}
 
 // Standard deterministic accounts for reproducible runs across environments
 export const FIXTURE_ACCOUNTS = {
@@ -57,10 +93,10 @@ export interface JobFailureRecoveryBundle {
 }
 
 export interface MaintainerAuthFixtureBundle {
-  intent: MaintainerIntent;
+  intent: FixtureMaintainerIntent;
   secret: string;
   secondApproverId: string;
-  receipt?: IntentReceipt;
+  receipt?: FixtureIntentReceipt;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -148,8 +184,11 @@ export function createValidAssetPaymentFixture(overrides: Partial<PaymentFixture
 /**
  * Generates a normal background job in queued state.
  */
-export function createValidQueuedJobFixture(overrides: Partial<Job> = {}): Job {
-  const now = new Date().toISOString();
+export function createValidQueuedJobFixture(
+  overrides: Partial<Job> = {},
+  nowMs = DEFAULT_FIXTURE_EPOCH_MS,
+): Job {
+  const now = new Date(nowMs).toISOString();
   return {
     id: overrides.id ?? 'job-norm-001',
     type: overrides.type ?? 'invoice.export_pdf',
@@ -174,9 +213,12 @@ export function createValidQueuedJobFixture(overrides: Partial<Job> = {}): Job {
 /**
  * Generates a normal webhook delivery bundle with valid signature and fresh timestamp.
  */
-export function createValidWebhookFixture(overrides: Partial<WebhookFixtureBundle> = {}): WebhookFixtureBundle {
+export function createValidWebhookFixture(
+  overrides: Partial<WebhookFixtureBundle> = {},
+  nowMs = DEFAULT_FIXTURE_EPOCH_MS,
+): WebhookFixtureBundle {
   const secret = overrides.secret ?? 'super_secret_webhook_key_2026';
-  const timestamp = overrides.timestamp ?? String(Math.floor(Date.now() / 1000));
+  const timestamp = overrides.timestamp ?? String(Math.floor(nowMs / 1000));
   const payload = overrides.payload ?? {
     event: 'invoice.paid',
     invoiceId: 'inv-100',
@@ -310,8 +352,8 @@ export function createMultiOperationPaymentFixture(targetValid = true): PaymentF
 /**
  * Generates an expired invoice state fixture to test settlement race conditions.
  */
-export function createExpiredInvoiceSettlementRaceFixture() {
-  const now = Date.now();
+export function createExpiredInvoiceSettlementRaceFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS) {
+  const now = nowMs;
   return {
     invoice: {
       id: 'inv-expired-race-01',
@@ -342,7 +384,10 @@ export function createExpiredInvoiceSettlementRaceFixture() {
  * Generates a dead-letter job fixture that has exhausted all maxAttempts
  * and contains complete diagnostic error history.
  */
-export function createDeadLetterJobEscalationFixture(overrides: Partial<Job> = {}): JobFailureRecoveryBundle {
+export function createDeadLetterJobEscalationFixture(
+  overrides: Partial<Job> = {},
+  nowMs = DEFAULT_FIXTURE_EPOCH_MS,
+): JobFailureRecoveryBundle {
   const policy: RetryPolicy = {
     maxAttempts: 3,
     baseDelayMs: 500,
@@ -350,9 +395,9 @@ export function createDeadLetterJobEscalationFixture(overrides: Partial<Job> = {
     maxDelayMs: 2000,
   };
   const errors = [
-    { attempt: 1, at: new Date(Date.now() - 30_000).toISOString(), message: 'Horizon gateway timeout (504)' },
-    { attempt: 2, at: new Date(Date.now() - 20_000).toISOString(), message: 'Horizon connection reset (ECONNRESET)' },
-    { attempt: 3, at: new Date(Date.now() - 10_000).toISOString(), message: 'Max attempts exhausted: Horizon unreachable' },
+    { attempt: 1, at: new Date(nowMs - 30_000).toISOString(), message: 'Horizon gateway timeout (504)' },
+    { attempt: 2, at: new Date(nowMs - 20_000).toISOString(), message: 'Horizon connection reset (ECONNRESET)' },
+    { attempt: 3, at: new Date(nowMs - 10_000).toISOString(), message: 'Max attempts exhausted: Horizon unreachable' },
   ];
 
   const job: Job = {
@@ -362,15 +407,15 @@ export function createDeadLetterJobEscalationFixture(overrides: Partial<Job> = {
     status: 'dead',
     attempts: 3,
     retryPolicy: policy,
-    runAt: new Date().toISOString(),
+    runAt: new Date(nowMs).toISOString(),
     lockedUntil: null,
     lockedBy: null,
     idempotencyKey: 'idem-dead-001',
     correlationId: 'corr-dead-001',
     errors,
     result: null,
-    createdAt: new Date(Date.now() - 60_000).toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: new Date(nowMs - 60_000).toISOString(),
+    updatedAt: new Date(nowMs).toISOString(),
     completedAt: null,
     ...overrides,
   };
@@ -386,8 +431,8 @@ export function createDeadLetterJobEscalationFixture(overrides: Partial<Job> = {
  * Generates an orphaned job with an expired worker lease (crashed worker simulation).
  * Demonstrates stale lock recovery where lockedUntil < now.
  */
-export function createStaleJobLockRecoveryFixture(): Job {
-  const pastTime = new Date(Date.now() - 60_000).toISOString();
+export function createStaleJobLockRecoveryFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS): Job {
+  const pastTime = new Date(nowMs - 60_000).toISOString();
   return {
     id: 'job-crashed-worker-001',
     type: 'invoice.settlement_verify',
@@ -395,14 +440,14 @@ export function createStaleJobLockRecoveryFixture(): Job {
     status: 'running',
     attempts: 1,
     retryPolicy: { ...DEFAULT_RETRY_POLICY },
-    runAt: new Date(Date.now() - 120_000).toISOString(),
+    runAt: new Date(nowMs - 120_000).toISOString(),
     lockedUntil: pastTime, // Lease expired 1 minute ago!
     lockedBy: 'worker-dead-pid-9999',
     idempotencyKey: 'idem-crash-001',
     correlationId: 'corr-crash-001',
     errors: [],
     result: null,
-    createdAt: new Date(Date.now() - 120_000).toISOString(),
+    createdAt: new Date(nowMs - 120_000).toISOString(),
     updatedAt: pastTime,
     completedAt: null,
   };
@@ -411,14 +456,14 @@ export function createStaleJobLockRecoveryFixture(): Job {
 /**
  * Generates a transient Horizon 429 rate-limited response structure with retry headers.
  */
-export function createTransientHorizonRateLimitFixture() {
+export function createTransientHorizonRateLimitFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS) {
   return {
     status: 429,
     headers: {
       'retry-after': '3',
       'x-ratelimit-limit': '3600',
       'x-ratelimit-remaining': '0',
-      'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3),
+      'x-ratelimit-reset': String(Math.floor(nowMs / 1000) + 3),
     },
     body: {
       type: 'https://stellar.org/horizon-errors/rate_limit_exceeded',
@@ -437,9 +482,12 @@ export function createTransientHorizonRateLimitFixture() {
  * Generates a maintainer intent fixture that requires a second approver
  * but is executed without approval (asserts APPROVAL_REQUIRED).
  */
-export function createMaintainerMissingSecondApproverFixture(secret = 'a'.repeat(32)): MaintainerAuthFixtureBundle {
-  const now = new Date();
-  const intent: MaintainerIntent = {
+export function createMaintainerMissingSecondApproverFixture(
+  secret = 'a'.repeat(32),
+  nowMs = DEFAULT_FIXTURE_EPOCH_MS,
+): MaintainerAuthFixtureBundle {
+  const now = new Date(nowMs);
+  const intent: FixtureMaintainerIntent = {
     id: 'intent-missing-second-01',
     action: 'invoice.cancel',
     target: 'inv-to-cancel-01',
@@ -447,7 +495,7 @@ export function createMaintainerMissingSecondApproverFixture(secret = 'a'.repeat
     requestedBy: FIXTURE_ACCOUNTS.maintainerLead,
     approvedBy: null, // NOT approved!
     params: { reason: 'chargeback_fraud' },
-    paramsHash: createHash('sha256').update(canonicalJson({ reason: 'chargeback_fraud' })).digest('hex'),
+    paramsHash: createHash('sha256').update(canonicalFixtureJson({ reason: 'chargeback_fraud' })).digest('hex'),
     confirmationPhrase: 'invoice.cancel inv-to-cancel-01',
     createdAt: now.toISOString(),
     expiresAt: new Date(now.getTime() + 15 * 60_000).toISOString(),
@@ -466,9 +514,12 @@ export function createMaintainerMissingSecondApproverFixture(secret = 'a'.repeat
 /**
  * Generates an expired maintainer intent (asserts INTENT_EXPIRED).
  */
-export function createMaintainerExpiredTtlFixture(secret = 'a'.repeat(32)): MaintainerAuthFixtureBundle {
-  const expiredTime = new Date(Date.now() - 300_000).toISOString();
-  const intent: MaintainerIntent = {
+export function createMaintainerExpiredTtlFixture(
+  secret = 'a'.repeat(32),
+  nowMs = DEFAULT_FIXTURE_EPOCH_MS,
+): MaintainerAuthFixtureBundle {
+  const expiredTime = new Date(nowMs - 300_000).toISOString();
+  const intent: FixtureMaintainerIntent = {
     id: 'intent-expired-ttl-01',
     action: 'job.requeue_dead',
     target: 'job-123',
@@ -476,9 +527,9 @@ export function createMaintainerExpiredTtlFixture(secret = 'a'.repeat(32)): Main
     requestedBy: FIXTURE_ACCOUNTS.maintainerLead,
     approvedBy: FIXTURE_ACCOUNTS.maintainerSec,
     params: {},
-    paramsHash: createHash('sha256').update(canonicalJson({})).digest('hex'),
+    paramsHash: createHash('sha256').update(canonicalFixtureJson({})).digest('hex'),
     confirmationPhrase: 'job.requeue_dead job-123',
-    createdAt: new Date(Date.now() - 900_000).toISOString(),
+    createdAt: new Date(nowMs - 900_000).toISOString(),
     expiresAt: expiredTime, // Already expired!
     status: 'approved',
     risk: null,
@@ -495,8 +546,8 @@ export function createMaintainerExpiredTtlFixture(secret = 'a'.repeat(32)): Main
 /**
  * Generates a webhook fixture with a stale timestamp (> 300 seconds old, replay attack vector).
  */
-export function createWebhookStaleTimestampFixture(): WebhookFixtureBundle {
-  const staleTimestamp = String(Math.floor(Date.now() / 1000) - 600); // 10 minutes ago
+export function createWebhookStaleTimestampFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS): WebhookFixtureBundle {
+  const staleTimestamp = String(Math.floor(nowMs / 1000) - 600); // 10 minutes ago
   const secret = 'webhook_secret_key_prod_test';
   const payload = { event: 'invoice.paid', invoiceId: 'inv-stale-01' };
   const signature = signWebhookPayload(payload, secret, staleTimestamp);
@@ -512,8 +563,8 @@ export function createWebhookStaleTimestampFixture(): WebhookFixtureBundle {
 /**
  * Generates a webhook fixture with a forged/tampered signature.
  */
-export function createWebhookForgedHmacFixture(): WebhookFixtureBundle {
-  const timestamp = String(Math.floor(Date.now() / 1000));
+export function createWebhookForgedHmacFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS): WebhookFixtureBundle {
+  const timestamp = String(Math.floor(nowMs / 1000));
   const secret = 'valid_secret_key_123456';
   const payload = { event: 'invoice.paid', invoiceId: 'inv-forged-01' };
   const signature = 'sha256=' + '0'.repeat(64); // Invalid signature
@@ -529,11 +580,11 @@ export function createWebhookForgedHmacFixture(): WebhookFixtureBundle {
 /**
  * Generates a tampered audit trail where an intermediate block's hash or payload was corrupted.
  */
-export function createCorruptedAuditChainFixture() {
-  const baseEvent = (id: string, prevHash: string | null): AuditEvent => {
+export function createCorruptedAuditChainFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS) {
+  const baseEvent = (id: string, prevHash: string | null, offsetMs: number): AuditEvent => {
     const raw: Omit<AuditEvent, 'hash'> = {
       id,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(nowMs + offsetMs).toISOString(),
       action: 'INVOICE_CREATED',
       actor: { type: 'seller', id: FIXTURE_ACCOUNTS.seller },
       scope: { entityType: 'invoice', entityId: id },
@@ -541,13 +592,13 @@ export function createCorruptedAuditChainFixture() {
     };
     return {
       ...raw,
-      hash: createHash('sha256').update(canonicalJson(raw)).digest('hex'),
+      hash: createHash('sha256').update(canonicalFixtureJson(raw)).digest('hex'),
     };
   };
 
-  const event1 = baseEvent('event-01', null);
-  const event2 = baseEvent('event-02', event1.hash!);
-  const event3 = baseEvent('event-03', event2.hash!);
+  const event1 = baseEvent('event-01', null, 0);
+  const event2 = baseEvent('event-02', event1.hash!, 1000);
+  const event3 = baseEvent('event-03', event2.hash!, 2000);
 
   // Corrupt event 2 by tampering with its actor in-place without recalculating hash
   const corruptedEvent2 = {
@@ -559,6 +610,110 @@ export function createCorruptedAuditChainFixture() {
     validChain: [event1, event2, event3],
     corruptedChain: [event1, corruptedEvent2, event3],
     tamperedIndex: 1,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5. SECURITY, OWNERSHIP, POLICY & BATCH FIXTURES                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Generates a deterministic compromised maintainer session & invalidation payload (#535).
+ */
+export function createSecuritySessionCompromiseFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS) {
+  return {
+    subjectId: FIXTURE_ACCOUNTS.maintainerLead,
+    targetSellerId: FIXTURE_ACCOUNTS.seller,
+    capabilitySecret: 'fixture_capability_secret_32_bytes_min!',
+    issuedAtMs: nowMs - 60_000,
+    compromisedAtMs: nowMs,
+    invalidationInput: {
+      subjectId: FIXTURE_ACCOUNTS.maintainerLead,
+      kind: 'credential_compromised' as const,
+      reason: 'Simulated credential leak detected in fixture harness',
+      triggeredBy: FIXTURE_ACCOUNTS.maintainerSec,
+      idempotencyKey: 'fixture-sec-inval-001',
+    },
+  };
+}
+
+/**
+ * Generates a deterministic ownership transfer expiry & stale-owner conflict fixture (#538).
+ */
+export function createOwnershipTransferExpiredFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS) {
+  return {
+    resourceType: 'ORGANIZATION' as const,
+    resourceId: 'org-fixture-001',
+    currentOwnerId: FIXTURE_ACCOUNTS.maintainerLead,
+    targetOwnerId: FIXTURE_ACCOUNTS.maintainerSec,
+    reason: 'Planned leadership handoff',
+    initiatedAtMs: nowMs - 49 * 60 * 60 * 1000,
+    ttlMs: 48 * 60 * 60 * 1000,
+    expiredAtMs: nowMs,
+  };
+}
+
+/**
+ * Generates a deterministic policy simulation dataset & drifted proposal fixture (#534).
+ */
+export function createPolicySimulationDriftFixture(nowMs = DEFAULT_FIXTURE_EPOCH_MS) {
+  const createdAt = new Date(nowMs);
+  const expiresAt = new Date(nowMs + 7 * 86_400_000);
+  const baseInvoices = [100, 600, 900, 1200].map((amount, idx) => ({
+    id: `inv-fixture-pol-${idx + 1}`,
+    sellerPublicKey: FIXTURE_ACCOUNTS.seller,
+    amount,
+    assetCode: 'XLM',
+    memo: `POL-${idx + 1}`,
+    status: 'PENDING' as const,
+    createdAt,
+    expiresAt,
+  }));
+
+  return {
+    actor: { id: FIXTURE_ACCOUNTS.maintainerLead, role: 'maintainer' as const },
+    proposedPolicy: { maxAmount: 500 },
+    cursorSecret: 'fixture_policy_preview_secret_32_bytes!',
+    initialInvoices: baseInvoices,
+    driftedInvoices: [
+      ...baseInvoices,
+      {
+        id: 'inv-fixture-pol-5',
+        sellerPublicKey: FIXTURE_ACCOUNTS.seller,
+        amount: 2000,
+        assetCode: 'XLM',
+        memo: 'POL-5',
+        status: 'PENDING' as const,
+        createdAt,
+        expiresAt,
+      },
+    ],
+  };
+}
+
+/**
+ * Generates a deterministic mixed-outcome batch fixture (success, transient retryable, permanent failure).
+ */
+export function createPartialBatchFailureFixture() {
+  return {
+    batchId: 'batch-fixture-001',
+    items: [
+      { id: 'item-01', invoiceId: 'inv-ok-01', outcome: 'succeeded' as const, retryable: false },
+      {
+        id: 'item-02',
+        invoiceId: 'inv-rate-02',
+        outcome: 'failed' as const,
+        retryable: true,
+        errorCode: 'HORIZON_RATE_LIMITED',
+      },
+      {
+        id: 'item-03',
+        invoiceId: 'inv-bad-03',
+        outcome: 'failed' as const,
+        retryable: false,
+        errorCode: 'INVALID_ASSET_ISSUER',
+      },
+    ],
   };
 }
 
@@ -580,6 +735,7 @@ export const RareFailureFixtures = {
     networkMismatch: createNetworkPassphraseMismatchFixture,
     multiOperation: createMultiOperationPaymentFixture,
     expiredInvoiceRace: createExpiredInvoiceSettlementRaceFixture,
+    partialBatchFailure: createPartialBatchFailureFixture,
   },
   retry: {
     deadLetterEscalation: createDeadLetterJobEscalationFixture,
@@ -592,5 +748,14 @@ export const RareFailureFixtures = {
     webhookStaleTimestamp: createWebhookStaleTimestampFixture,
     webhookForgedHmac: createWebhookForgedHmacFixture,
     corruptedAuditChain: createCorruptedAuditChainFixture,
+  },
+  security: {
+    sessionCompromise: createSecuritySessionCompromiseFixture,
+  },
+  ownership: {
+    expiredTransfer: createOwnershipTransferExpiredFixture,
+  },
+  policy: {
+    simulationDrift: createPolicySimulationDriftFixture,
   },
 };
