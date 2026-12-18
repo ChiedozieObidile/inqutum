@@ -1412,6 +1412,42 @@ export const DOMAIN_ERROR_TAXONOMY: Record<string, DomainErrorDefinition> = {
       'If it persists, raise the ledger capacity so reserved tokens can be tracked.',
     ],
   },
+  PERMISSION_DENIED: {
+    code: 'PERMISSION_DENIED',
+    category: 'AUTHORIZATION',
+    httpStatus: 403,
+    retryable: false,
+    userSafeMessage: 'You do not have permission to perform this action',
+    recoveryAction: 'Ensure you are authenticated with the required role or wallet identity.',
+    remediation: [
+      'Verify that the signed-in wallet or operator role owns the requested resource.',
+      'Request access or an elevated role from the workspace owner if needed.',
+    ],
+  },
+  REQUESTER_MISMATCH: {
+    code: 'REQUESTER_MISMATCH',
+    category: 'AUTHORIZATION',
+    httpStatus: 403,
+    retryable: false,
+    userSafeMessage: 'Authenticated requester does not match the requested seller',
+    recoveryAction: 'Use the X-Requester header or wallet proof matching the target seller.',
+    remediation: [
+      'Confirm X-Requester or your signed wallet proof matches the sellerPublicKey parameter.',
+      'Retry with matching requester credentials.',
+    ],
+  },
+  WEBHOOK_HANDLER_FAILED: {
+    code: 'WEBHOOK_HANDLER_FAILED',
+    category: 'INTERNAL',
+    httpStatus: 500,
+    retryable: true,
+    userSafeMessage: 'Webhook event handler failed while processing event',
+    recoveryAction: 'Retry delivery; the webhook endpoint remains idempotent by event ID.',
+    remediation: [
+      'Retry the webhook delivery with the same X-Webhook-Event-Id.',
+      'Check backend logs for correlationId if retries continue to fail.',
+    ],
+  },
 };
 
 /**

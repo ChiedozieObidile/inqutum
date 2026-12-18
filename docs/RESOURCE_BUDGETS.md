@@ -19,6 +19,10 @@ CI-enforced ceilings for worst-case, high-cardinality workloads.
 | `db.invoice_stats` | `getInvoiceStats` | **2 queries** |
 | `db.get_invoice` | `getInvoiceById` | **2 queries** |
 | `db.metadata_minimization_dry_run_2k` | dry run over 2k rows, pages of 500 | **5 queries**, no UPDATE |
+| `load.normal_concurrent_burst` | concurrent mixed create/list/stats burst across whale & long-tail sellers | 2 000 ms CPU, p95 ≤ 100 ms, p99 ≤ 250 ms, +96 MB heap |
+| `load.failure_adversarial_and_cardinality` | deep-nested input-limit rejections + >500 distinct 404 route burst | 1 500 ms CPU, p95 ≤ 100 ms, p99 ≤ 250 ms, +64 MB heap, **≤ 501 metric keys** |
+| `load.retry_storm_contention` | concurrent settlement retry storm with transient 503s & lock contention | 2 000 ms CPU, p95 ≤ 150 ms, p99 ≤ 300 ms, +64 MB heap |
+| `load.auth_rejection_flood` | forged/wrong-scope capability token & unauthorized-actor flood | 1 500 ms CPU, p95 ≤ 50 ms, p99 ≤ 150 ms, +64 MB heap |
 
 Measured locally (Apple Silicon) at roughly 1/8 to 1/40 of each CPU ceiling.
 The headroom is intentional: budgets catch complexity regressions (O(n) → O(n²),
