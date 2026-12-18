@@ -351,6 +351,22 @@ export class OwnershipTransferService {
   }
 
   /**
+   * Returns a read-only point-in-time snapshot of registered resource owners and
+   * all transfer records for invariant monitoring (#464).
+   *
+   * Time Complexity: O(R + T)
+   */
+  public getOwnershipSnapshot(): {
+    resourceOwners: Map<string, string>;
+    transfers: OwnershipTransferRecord[];
+  } {
+    return {
+      resourceOwners: new Map(this.resourceOwners),
+      transfers: Array.from(this.transfers.values()),
+    };
+  }
+
+  /**
    * Lists all transfer history for a given resource.
    *
    * Time Complexity: O(T)
