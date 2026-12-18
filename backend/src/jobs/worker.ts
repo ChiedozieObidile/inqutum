@@ -15,6 +15,14 @@ import {
   RetryPolicy,
   computeBackoffMs,
 } from './job-types';
+import type { BackpressureController, BackpressureState } from './backpressure';
+import {
+  WorkerConcurrencyGovernor,
+  type ConcurrencyLimitPatch,
+  type WorkerConcurrencyConfig,
+  type WorkerConcurrencyMetrics,
+  type WorkerControlActor,
+} from './bounded-concurrency';
 
 export interface JobContext {
   job: Job;
@@ -76,6 +84,14 @@ export interface JobWorkerOptions {
    * without consuming an attempt (public-status pause/maintenance, #254).
    */
   gate?: (type: string) => boolean;
+  /** Maximum simultaneous in-flight jobs on this worker (default 1, #459). */
+  maxConcurrency?: number;
+  /** Optional bounded concurrency configuration (#459). */
+  concurrency?: Partial<WorkerConcurrencyConfig>;
+  /** Optional queue backpressure controller for cost release & throttling (#459). */
+  backpressure?: BackpressureController;
+  /** Optional pre-built concurrency governor (#459). */
+  governor?: WorkerConcurrencyGovernor;
 }
 
 export class JobWorker {
@@ -87,6 +103,8 @@ export class JobWorker {
   private readonly now: () => Date;
   private readonly log: (message: string, meta?: Record<string, unknown>) => void;
   private readonly gate: (type: string) => boolean;
+  private readonly backpressure?: BackpressureController;
+  private readonly governor: WorkerConcurrencyGovernor;
   private readonly activeExecutions = new Map<
     string,
     { controller: AbortController; cleanups: Array<() => Promise<void> | void> }
@@ -102,6 +120,34 @@ export class JobWorker {
     this.now = options.now ?? (() => new Date());
     this.log = options.log ?? ((message, meta) => console.log(`[jobs] ${message}`, meta ?? ''));
     this.gate = options.gate ?? (() => true);
+    this.backpressure = options.backpressure;
+    this.governor =
+      options.governor ??
+      new WorkerConcurrencyGovernor(
+        {
+          ...(options.concurrency ?? {}),
+          ...(options.maxConcurrency !== undefined ? { maxConcurrency: options.maxConcurrency } : {}),
+        },
+        options.backpressure
+      );
+  }
+
+  getConcurrencyMetrics(): WorkerConcurrencyMetrics {
+    return this.governor.getMetrics();
+  }
+
+  updateConcurrencyLimits(
+    patch: ConcurrencyLimitPatch,
+    actor: WorkerControlActor | undefined
+  ): WorkerConcurrencyMetrics {
+    const metrics = this.governor.updateLimits(patch, actor);
+    this.log('worker concurrency limits updated', {
+      actorId: actor?.actorId,
+      role: actor?.role,
+      maxConcurrency: metrics.maxConcurrency,
+      maxInFlightCost: metrics.maxInFlightCost,
+    });
+    return metrics;
   }
 
   register(type: string, handler: JobHandler): this {
@@ -142,14 +188,13 @@ export class JobWorker {
     return this.store.cancel(id, reason, this.now());
   }
 
-  /** Claims and runs at most one job. Returns the processed job, or null when idle. */
-  async runOnce(): Promise<Job | null> {
-    const types = [...this.handlers.keys()].filter((type) => this.gate(type));
-    if (types.length === 0) return null;
+  private async currentQueueBackpressureState(): Promise<BackpressureState | undefined> {
+    if (!this.backpressure) return undefined;
+    const counts = await this.store.counts();
+    return this.backpressure.updateState((counts.queued ?? 0) + (counts.running ?? 0));
+  }
 
-    const claimed = await this.store.claimNext(this.workerId, this.now(), this.leaseMs, types);
-    if (!claimed) return null;
-
+  private async executeClaimedJob(claimed: Job, releaseSlot: () => void): Promise<Job> {
     const handler = this.handlers.get(claimed.type)!;
     const controller = new AbortController();
     const cleanups: Array<() => Promise<void> | void> = [];
@@ -211,34 +256,114 @@ export class JobWorker {
           return this.handleFailure(claimed, err);
         } finally {
           this.activeExecutions.delete(claimed.id);
+          releaseSlot();
         }
       }
     );
   }
 
-  /** Drains all currently-due jobs. */
+  /** Claims and runs at most one job. Returns the processed job, or null when idle or saturated. */
+  async runOnce(): Promise<Job | null> {
+    const gatedTypes = [...this.handlers.keys()].filter((type) => this.gate(type));
+    if (gatedTypes.length === 0) return null;
+
+    const queueState = await this.currentQueueBackpressureState();
+    const eligibleTypes = this.governor.filterEligibleTypes(gatedTypes, queueState);
+    if (eligibleTypes.length === 0) return null;
+
+    const claimed = await this.store.claimNext(this.workerId, this.now(), this.leaseMs, eligibleTypes);
+    if (!claimed) return null;
+
+    const releaseSlot = this.governor.acquire(claimed.type);
+    return this.executeClaimedJob(claimed, releaseSlot);
+  }
+
+  /**
+   * Drains up to `maxJobs` due jobs with bounded worker concurrency (`O(C)` active
+   * promises where `C = maxConcurrency`) and backpressure coordination (#459).
+   */
   async drain(maxJobs = 1_000): Promise<number> {
+    if (this.governor.limit <= 1) {
+      let processed = 0;
+      while (processed < maxJobs && (await this.runOnce())) processed += 1;
+      return processed;
+    }
+
+    const inFlight = new Set<Promise<void>>();
     let processed = 0;
-    while (processed < maxJobs && (await this.runOnce())) processed += 1;
+
+    while (processed < maxJobs) {
+      const gatedTypes = [...this.handlers.keys()].filter((type) => this.gate(type));
+      if (gatedTypes.length === 0) break;
+
+      const queueState = await this.currentQueueBackpressureState();
+      const eligibleTypes = this.governor.filterEligibleTypes(gatedTypes, queueState);
+
+      if (eligibleTypes.length === 0) {
+        if (inFlight.size === 0) break;
+        await Promise.race(inFlight);
+        continue;
+      }
+
+      const claimed = await this.store.claimNext(this.workerId, this.now(), this.leaseMs, eligibleTypes);
+      if (!claimed) {
+        if (inFlight.size === 0) break;
+        // If some registered types were gated by per-type/cost caps, wait for a
+        // slot to free up before checking again; if all types were eligible and
+        // none were due, drain remaining in-flight work and exit.
+        if (eligibleTypes.length < gatedTypes.length) {
+          await Promise.race(inFlight);
+          continue;
+        }
+        break;
+      }
+
+      const releaseSlot = this.governor.acquire(claimed.type);
+      processed += 1;
+
+      const task = this.executeClaimedJob(claimed, releaseSlot)
+        .then(() => undefined)
+        .finally(() => {
+          inFlight.delete(task);
+        });
+      inFlight.add(task);
+
+      if (this.governor.availableSlots === 0) {
+        await Promise.race(inFlight);
+      }
+    }
+
+    if (inFlight.size > 0) {
+      await Promise.all(inFlight);
+    }
     return processed;
   }
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => {
-      if (this.ticking) return;
-      this.ticking = true;
-      this.drain()
-        .catch((err) => this.log('worker tick failed', { error: err instanceof Error ? err.message : String(err) }))
-        .finally(() => {
-          this.ticking = false;
-        });
-    }, this.pollIntervalMs);
-    this.timer.unref?.();
+    const scheduleNext = () => {
+      const delay = this.governor.computePollDelayMs(this.pollIntervalMs);
+      this.timer = setTimeout(() => {
+        if (!this.timer) return;
+        if (this.ticking) {
+          scheduleNext();
+          return;
+        }
+        this.ticking = true;
+        this.drain()
+          .catch((err) => this.log('worker tick failed', { error: err instanceof Error ? err.message : String(err) }))
+          .finally(() => {
+            this.ticking = false;
+            if (this.timer) scheduleNext();
+          });
+      }, delay);
+      this.timer.unref?.();
+    };
+    scheduleNext();
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     for (const [id, active] of this.activeExecutions.entries()) {
       if (!active.controller.signal.aborted) {
