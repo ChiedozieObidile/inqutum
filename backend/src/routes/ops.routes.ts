@@ -114,12 +114,7 @@ import { ReconciliationError, ReconciliationService } from '../ops/reconciliatio
 import { EventLedger, eventLedger } from '../audit/event-ledger';
 import { FeatureRolloutController, featureRollout } from '../config/feature-rollout';
 import { registerGovernanceRoutes } from './governance.routes';
-import {
-  InvariantMonitorService,
-  InvariantMonitorUnavailableError,
-  UnauthorizedInvariantMonitorError,
-  type InvariantDomain,
-} from '../ops/invariant-monitor';
+import { verifyAuditReceipt, receiptKeyFromEnv, RECEIPT_KEY_ENV } from '../audit/audit-receipt';
 
 export interface OpsRouterOptions {
   storage: InvoiceStorage;
@@ -188,8 +183,8 @@ export interface OpsRouterOptions {
    * Pass null to disable the invalidation route (403).
    */
   securityInvalidator?: SecurityEventInvalidator | null;
-  /** Balance and ownership invariant monitor (#464). Defaults to one over `storage`. */
-  invariantMonitor?: InvariantMonitorService;
+  /** Environment read for the audit receipt signing key (#530). Defaults to process.env. */
+  receiptEnv?: Record<string, string | undefined>;
 }
 
 function defaultApprovals(): MaintainerApprovalService | null {
@@ -884,6 +879,43 @@ export function createOpsRouter(options: OpsRouterOptions): Router {
     capabilities,
     ledger: options.ledger ?? eventLedger,
     rollout: options.rollout ?? featureRollout,
+  });
+
+  // -- Signed audit receipt verification (#530) ------------------------------
+  // Verifies a detached receipt without needing the audit event: signature
+  // first (constant-time), then claims. When an auditEventId is supplied the
+  // receipt is additionally checked against that stored event (id, hash, actor,
+  // scope and state digests), so an operator can prove a receipt describes a
+  // recorded change and not merely a well-signed token.
+  router.post('/ops/audit-receipts/verify', admin, (req, res, next) => {
+    try {
+      const receipt = typeof req.body?.receipt === 'string' ? req.body.receipt : '';
+      if (!receipt) {
+        return fail(res, req, 400, 'INVALID_RECEIPT_VERIFICATION', 'receipt (a signed receipt string) is required');
+      }
+      let key: string | null;
+      try {
+        key = receiptKeyFromEnv(options.receiptEnv ?? process.env);
+      } catch {
+        return fail(res, req, 503, 'RECEIPT_KEY_INVALID', 'The audit receipt signing key is configured but invalid; verification is unavailable');
+      }
+      if (key === null) {
+        return fail(res, req, 503, 'RECEIPT_KEY_MISSING', `${RECEIPT_KEY_ENV} is not set, so receipts cannot be verified by this instance`);
+      }
+      const eventId = typeof req.body?.auditEventId === 'string' && req.body.auditEventId !== '' ? req.body.auditEventId : null;
+      const event = eventId ? auditStore.getAuditEvents({ limit: 500 }).events.find((e) => e.id === eventId) ?? null : null;
+      if (eventId && !event) {
+        return fail(res, req, 404, 'RECEIPT_EVENT_NOT_FOUND', 'No retained audit event has that id');
+      }
+      const outcome = verifyAuditReceipt(receipt, key, event ?? undefined);
+      res.json({
+        success: outcome.valid,
+        data: outcome,
+        correlationId: req.correlationId,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Stale projection detection and repair recommendations (Issue #269)
