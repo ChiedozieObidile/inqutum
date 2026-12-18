@@ -10,6 +10,7 @@ import {
   checkSecurityGate,
   checkSmokeTestsGate,
   checkRollbackRehearsalGate,
+  UnauthorizedReleaseGateError,
 } from '../../scripts/release-readiness-gate';
 import { backoffDelay, isAllowedProbeUrl, type ProbeOptions } from '../../scripts/http-probe';
 import type { ValidationDatabase } from '../src/db/restore-validation';
@@ -470,6 +471,105 @@ describe('Release readiness checks for migrations, smoke tests and rollback (Iss
       });
       assert.equal(report.ready, true, JSON.stringify(report.gates, null, 2));
       assert.ok(report.gates.rollback_rehearsal.details.includes('Rehearsed against the target database (read-only session).'));
+    });
+
+    it('detects PII boundary violations in notification-service.ts instead of passing silently (#551)', async () => {
+      const tempDir = path.join(REPO_ROOT, 'backend', 'tests', 'fixtures', 'temp-pii-leak');
+      fs.mkdirSync(path.join(tempDir, 'backend', 'src', 'notifications'), { recursive: true });
+      try {
+        fs.writeFileSync(
+          path.join(tempDir, 'backend', 'src', 'notifications', 'notification-service.ts'),
+          `export function notify(customerEmail: string) { return { to: customerEmail }; }`
+        );
+        const result = await checkSecurityGate(tempDir);
+        assert.equal(result.status, 'FAIL');
+        assert.match(result.summary, /PII boundary violation/i);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('blocks production releaseEnv when ALLOW_SIMULATE=true, wildcard CORS, or weak admin token is set', async () => {
+      const badEnv = await checkSecurityGate(REPO_ROOT, {
+        releaseEnv: {
+          NODE_ENV: 'production',
+          ALLOW_SIMULATE: 'true',
+          FRONTEND_URL: '*',
+          JOBS_ADMIN_TOKEN: 'short',
+        },
+      });
+      assert.equal(badEnv.status, 'FAIL');
+      assert.equal(badEnv.details.length, 3);
+
+      const goodEnv = await checkSecurityGate(REPO_ROOT, {
+        releaseEnv: {
+          NODE_ENV: 'production',
+          ALLOW_SIMULATE: 'false',
+          FRONTEND_URL: 'https://app.quittance.app',
+          JOBS_ADMIN_TOKEN: 'a-very-strong-admin-token-32-chars',
+        },
+      });
+      assert.equal(goodEnv.status, 'PASS');
+    });
+
+    it('retries transient DB connection errors and stops immediately on SQL auth errors (#551)', async () => {
+      let transientCalls = 0;
+      const recoveringDb: ValidationDatabase = {
+        async query(sql: string, params: unknown[] = []) {
+          transientCalls++;
+          if (transientCalls === 1) {
+            const err: any = new Error('connection reset');
+            err.code = 'ECONNRESET';
+            throw err;
+          }
+          return converged.query(sql, params);
+        },
+      };
+      const recovered = await checkMigrationsGate(REPO_ROOT, {
+        database: recoveringDb,
+        dbRetries: 2,
+        dbRetryDelayMs: 1,
+      });
+      assert.equal(recovered.status, 'PASS');
+      assert.ok(transientCalls >= 2);
+
+      let authCalls = 0;
+      const authFailDb: ValidationDatabase = {
+        async query() {
+          authCalls++;
+          const err: any = new Error('permission denied');
+          err.code = '42501';
+          throw err;
+        },
+      };
+      const authBlocked = await checkMigrationsGate(REPO_ROOT, {
+        database: authFailDb,
+        dbRetries: 3,
+        dbRetryDelayMs: 1,
+      });
+      assert.equal(authBlocked.status, 'FAIL');
+      assert.equal(authCalls, 1);
+    });
+
+    it('enforces actorRole authorization and --approved-by attribution (#551)', async () => {
+      await assert.rejects(
+        () => runReleaseReadinessGate({ repoRoot: REPO_ROOT, actorRole: 'VIEWER' }),
+        (err: unknown) => err instanceof UnauthorizedReleaseGateError && err.httpStatus === 403
+      );
+
+      const unattributed = await checkMigrationsGate(REPO_ROOT, {
+        approvedDestructive: ['users'],
+        requireAttribution: true,
+      });
+      assert.equal(unattributed.status, 'FAIL');
+      assert.match(unattributed.summary, /maintainer attribution/i);
+
+      const attributed = await checkMigrationsGate(REPO_ROOT, {
+        approvedDestructive: ['users'],
+        approvedBy: 'maintainer@parcel',
+        requireAttribution: true,
+      });
+      assert.equal(attributed.status, 'PASS');
     });
   });
 });

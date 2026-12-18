@@ -128,3 +128,10 @@ npx tsx scripts/release-readiness-gate.ts --json
 1. **Gate Failure Triage**: Inspect the CLI summary and `details` array to identify the offending gate.
 2. **Schema Rollback**: If a schema migration is rejected, consult `docs/MIGRATIONS.md` and use the forward-fix notes associated with the planned action.
 3. **Data Coherence Recovery**: Run `pnpm run db:validate` to generate an audit report of row-level invariant violations and apply designated remediations.
+
+## Hardening, Retries & Authorization (#551)
+
+- **Authorization**: `runReleaseReadinessGate` enforces `actorRole` (`OWNER`, `ADMIN`, or `RELEASE_MANAGER`); unprivileged roles fail with `UnauthorizedReleaseGateError` (HTTP `403`). Destructive approvals (`--approve-destructive=...`) require maintainer attribution (`--approved-by=<maintainer>`).
+- **Production environment invariants**: Supplying `releaseEnv` with `NODE_ENV=production` blocks `ALLOW_SIMULATE=true`, wildcard `FRONTEND_URL=*`, and weak `JOBS_ADMIN_TOKEN` (`< 16` chars).
+- **Transient DB retry**: `checkMigrationsGate` and `checkRollbackRehearsalGate` retry transient connection errors (`ECONNRESET`, `ETIMEDOUT`, `ECONNREFUSED`, Postgres `57P03`) up to `dbRetries` (default `2`) while failing immediately without retry on SQL authorization errors (`42501`, `28P01`).
+- **Missing-table & PII leak enforcement**: `checkSecurityGate` blocks customer PII leaks in `notification-service.ts`, and `checkRollbackRehearsalGate` fails closed when any required table is missing after restore.
