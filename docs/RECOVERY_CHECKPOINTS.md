@@ -32,6 +32,7 @@ it, keyed by an idempotency key:
 - **Checkpoint store down:** the send is refused (retryable) rather than made unrecorded.
 - **Fencing:** every settle is conditional on the attempt number, so a run that lost its claim cannot overwrite a newer one.
 - **Key reused for a different payload:** each checkpoint stores a SHA-256 fingerprint of the email (recipient, subject, body). A different payload under the same key returns `422` (`EMAIL_IDEMPOTENCY_KEY_REUSED` / `IDEMPOTENCY_KEY_REUSED`) and is never answered with the first email's result. This follows the IETF Idempotency-Key draft (`draft-ietf-httpapi-idempotency-key-header`), which also recommends `409` for a request still in progress.
+- **Key reused for a different effect:** a checkpoint is bound to both its effect name and fingerprint. Even if two operations have identical payload fingerprints, they cannot replay each other's stored result.
 - **Authorization:** an invoice email key is scoped to the invoice id, so reusing a key on another invoice can never replay this invoice's result.
 
 ## Resolving `in_doubt` (operator)

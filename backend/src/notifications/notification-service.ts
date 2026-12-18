@@ -150,7 +150,7 @@ export class MemoryNotificationStore {
    * while a replay for the same wallet must still be suppressed.
    */
   private dedupIndexKey(recipient: string, dedupKey: string): string {
-    return `${recipient}:${dedupKey}`;
+    return JSON.stringify([recipient, dedupKey]);
   }
 
   /** Returns the existing notification (created=false) if the recipient already received this dedup key. */
