@@ -1,9 +1,10 @@
 'use client';
 
-import { useRef, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { Loader2 } from 'lucide-react';
 import { Boundary } from './Boundary';
 import { PAY_FOCUS_IDS } from '@/lib/pay-status-a11y';
+import { classifyVerifyError } from '@/lib/pay-verify-panel-contract';
 
 interface PayVerifyPanelProps {
   txHash: string;
@@ -15,14 +16,53 @@ interface PayVerifyPanelProps {
   onVerify: () => Promise<boolean>;
 }
 
-function PayVerifyPanel({ txHash, verifying, error, onChange, onVerify }: PayVerifyPanelProps) {
+/*
+ * Contract (issue #165), shared with lib/pay-verify-panel-contract.js:
+ * - Hash format and API rejections stay owned by the page (`error` prop), so
+ *   the wording matches the rest of the pay flow.
+ * - Degraded dependency: if onVerify throws or rejects instead of resolving
+ *   false, the panel classifies it (service unavailable vs. not verified),
+ *   shows it inline and keeps the form usable. It never becomes an unhandled
+ *   rejection.
+ * - Any failure moves focus back to the hash input so the payer can retry.
+ * - A second submit while one is in flight is ignored, even before the page
+ *   has flipped `verifying` (e.g. a fast double Enter).
+ * - Editing the hash clears the panel's own error.
+ */
+function PayVerifyPanel({
+  txHash,
+  verifying,
+  error: pageError,
+  onChange,
+  onVerify: verifyTransaction,
+}: PayVerifyPanelProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const inFlight = useRef(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const error = pageError ?? localError;
+
+  // Resolves false instead of rejecting, so a throwing dependency is a normal failure.
+  const onVerify = async (): Promise<boolean> => {
+    try {
+      return await verifyTransaction();
+    } catch (failure) {
+      setLocalError(classifyVerifyError(failure));
+      return false;
+    }
+  };
 
   // A form so Enter in the hash field submits, as it does in every other form.
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (verifying) return;
-    if (!(await onVerify())) inputRef.current?.focus();
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setLocalError(null);
+    try {
+      if (!(await onVerify())) inputRef.current?.focus();
+    } finally {
+      inFlight.current = false;
+    }
   };
 
   return (
@@ -38,7 +78,10 @@ function PayVerifyPanel({ txHash, verifying, error, onChange, onVerify }: PayVer
             aria-invalid={Boolean(error)}
             aria-describedby={error ? `tx-hash-hint ${PAY_FOCUS_IDS.verifyError}` : 'tx-hash-hint'}
             value={txHash}
-            onChange={(event) => onChange(event.target.value)}
+            onChange={(event) => {
+              setLocalError(null);
+              onChange(event.target.value);
+            }}
             maxLength={64}
             className="input flex-1"
           />
