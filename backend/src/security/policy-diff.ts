@@ -298,54 +298,22 @@ export function formatPolicyDiff(diff: PolicyDiff): string {
 }
 
 /**
- * CLI entry point for policy diff preview.
- * Usage: node dist/security/policy-diff.js path/to/proposed.env
+ * Parses environment variables from a .env file format string.
+ * Returns a record of environment variable key-value pairs.
  */
-export async function main() {
-  const proposedEnvFile = process.argv[2];
-
-  if (!proposedEnvFile) {
-    console.error('Usage: npm run preview:policy-diff path/to/proposed.env');
-    process.exit(1);
-  }
-
-  // Load proposed environment from file
-  const fs = await import('fs');
-  const path = await import('path');
-
-  if (!fs.existsSync(proposedEnvFile)) {
-    console.error(`Error: File not found: ${proposedEnvFile}`);
-    process.exit(1);
-  }
-
-  const proposedContent = fs.readFileSync(proposedEnvFile, 'utf-8');
-  const proposedEnv: Record<string, string> = {};
-
-  for (const line of proposedContent.split('\n')) {
+export function parseEnvFileContent(content: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  
+  for (const line of content.split('\n')) {
     const trimmed = line.trim();
     if (trimmed && !trimmed.startsWith('#')) {
       const [key, ...valueParts] = trimmed.split('=');
       if (key) {
-        proposedEnv[key] = valueParts.join('=').replace(/^["']|["']$/g, '');
+        env[key] = valueParts.join('=').replace(/^["']|["']$/g, '');
       }
     }
   }
-
-  const currentEnv = process.env;
-  const diff = previewPolicyChanges(currentEnv, proposedEnv);
-
-  console.log(formatPolicyDiff(diff));
-
-  // Exit with status 1 if there are high-impact changes (requires explicit review)
-  const hasHighImpact = diff.changes.some((c) => c.impact === 'high');
-  process.exit(hasHighImpact ? 1 : 0);
-}
-
-// Run if executed directly
-if (require.main === module) {
-  main().catch((error) => {
-    console.error('Fatal error:', error);
-    process.exit(2);
-  });
+  
+  return env;
 }
 

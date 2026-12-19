@@ -18,11 +18,8 @@
     "start:mvp": "tsx src/server-mvp.ts",
     "start:mvp:prod": "node dist/server-mvp.js",
     "deploy:smoke": "node ../scripts/deploy-smoke.mjs",
-<<<<<<< HEAD
-    "verify:rollback": "tsx src/deployment/rollback-verification.ts",
-=======
-    "preview:policy-diff": "tsx src/security/policy-diff.ts",
->>>>>>> 7393bb5 (feat: add policy diff preview for configuration changes (#540))
+    "verify:rollback": "tsx scripts/verify-rollback.ts",
+    "preview:policy-diff": "tsx scripts/preview-policy-diff.ts",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:seed": "tsx src/db/seed.ts",
     "typecheck": "tsc --noEmit"

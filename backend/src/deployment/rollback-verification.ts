@@ -16,7 +16,7 @@
  */
 
 import { deploymentReadiness } from '../config/runtime';
-import type { Pool } from 'pg';
+import { Pool } from 'pg';
 
 export interface RollbackVerificationResult {
   success: boolean;
@@ -238,40 +238,13 @@ export async function verifyRollback(
 }
 
 /**
- * CLI entry point for rollback verification.
- * Run with: node dist/deployment/rollback-verification.js [baseUrl]
+ * Creates a database pool for rollback verification.
+ * Call this from your own CLI script or automation tool.
  */
-export async function main() {
-  const baseUrl = process.argv[2] || process.env.APP_BASE_URL || 'http://localhost:3001';
-
-  console.log(`Verifying rollback at: ${baseUrl}\n`);
-
-  // Dynamically import pg to avoid bundling issues
-  const { Pool } = await import('pg');
-  const pool = new Pool({
+export function createVerificationPool(): Pool {
+  return new Pool({
     connectionString: process.env.DATABASE_URL,
     ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : undefined,
-  });
-
-  try {
-    const result = await verifyRollback(pool, baseUrl);
-    await pool.end();
-
-    // Exit with non-zero status if verification failed
-    process.exit(result.success ? 0 : 1);
-  } catch (error: any) {
-    console.error('\n❌ Rollback verification crashed:', error.message);
-    console.error(error.stack);
-    await pool.end();
-    process.exit(2);
-  }
-}
-
-// Run if executed directly
-if (require.main === module) {
-  main().catch((error) => {
-    console.error('Fatal error:', error);
-    process.exit(2);
   });
 }
 
