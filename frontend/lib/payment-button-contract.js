@@ -64,7 +64,15 @@ function validatePaymentRequest(params) {
  * @returns {{ title: string; description: string; isTrustline: boolean; duration?: number }}
  */
 function classifyPaymentError(error, assetCode = 'XLM') {
-  const rawMsg = error?.message || '';
+  // Freighter rejects with a plain string (e.g. "User declined access") as
+  // well as Error objects, so both shapes must keep their message.
+  const rawMsg = (
+    typeof error === 'string'
+      ? error
+      : typeof error?.message === 'string'
+        ? error.message
+        : ''
+  ).trim();
   const isTrustline =
     assetCode !== 'XLM' && String(rawMsg).toLowerCase().includes('trustline');
   const title = isTrustline ? `${assetCode} trustline required` : 'Payment failed';

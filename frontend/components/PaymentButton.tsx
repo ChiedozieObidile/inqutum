@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { sendPayment, checkWalletConnection, requestWalletAccess } from '@/lib/stellar';
 import { toast } from 'sonner';
 import { Wallet, Loader2 } from 'lucide-react';
@@ -47,9 +47,13 @@ export default function PaymentButton({
   onError,
 }: PaymentButtonProps) {
   const [loading, setLoading] = useState(false);
+  // `loading` only updates on the next render, so two clicks in the same tick
+  // could both start a payment. The ref closes that window synchronously.
+  const inFlightRef = useRef(false);
 
   const handlePayment = async () => {
     if (loading) return;
+    if (inFlightRef.current) return;
 
     const validation = validatePaymentRequest({
       destination,
@@ -66,6 +70,7 @@ export default function PaymentButton({
       return;
     }
 
+    inFlightRef.current = true;
     setLoading(true);
     onStart?.();
 
@@ -126,7 +131,9 @@ export default function PaymentButton({
       }
 
       onSuccess?.(txHash);
-    } catch (error: any) {
+    } catch (error: unknown) {
+      // classifyPaymentError keeps string rejections (Freighter's usual shape)
+      // as well as Error messages, so the payer sees why the attempt failed.
       const { title, description, duration } = classifyPaymentError(error, assetCode);
       toast.error(title, {
         id: PAY_TOAST_ID,
@@ -135,6 +142,7 @@ export default function PaymentButton({
       });
       onError?.(title);
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   };

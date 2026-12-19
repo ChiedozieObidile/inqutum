@@ -31,7 +31,7 @@ export function validatePaymentRequest(params?: {
 }): PaymentValidationResult;
 
 export function classifyPaymentError(
-  error: any,
+  error: unknown,
   assetCode?: string
 ): {
   title: string;
