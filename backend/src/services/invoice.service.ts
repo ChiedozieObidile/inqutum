@@ -200,7 +200,20 @@ export class InvoiceService {
       params.push(after.createdAt.toISOString(), after.id);
     }
 
-    query += ` ORDER BY ${sortKey} DESC, id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    // Deterministic ordering (#536): When no status filter is applied (mixed-status lists),
+    // group by status priority (PENDING > PAID > EXPIRED > CANCELLED) for consistent UX,
+    // then by recency within each group. When status is filtered, skip the CASE expression.
+    const statusOrder = status
+      ? ''
+      : `CASE status 
+           WHEN 'PENDING' THEN 1 
+           WHEN 'PAID' THEN 2 
+           WHEN 'EXPIRED' THEN 3 
+           WHEN 'CANCELLED' THEN 4 
+           ELSE 5 
+         END, `;
+    
+    query += ` ORDER BY ${statusOrder}${sortKey} DESC, id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
     params.push(limit, offset);
 
     const result = await this.db.query(query, params);

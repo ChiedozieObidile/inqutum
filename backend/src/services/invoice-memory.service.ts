@@ -75,7 +75,28 @@ export class InvoiceMemoryService {
       invoices = invoices.filter((inv) => inv.sellerPublicKey === sellerPublicKey);
     }
 
-    invoices.sort(compareNewestFirst);
+    // Deterministic ordering (#536): When no status filter is applied (mixed-status lists),
+    // group by status priority (PENDING > PAID > EXPIRED > CANCELLED) for consistent UX,
+    // then by recency within each group. When status is filtered, sort only by time.
+    invoices.sort((a, b) => {
+      if (!status) {
+        // Status priority order for mixed-status lists
+        const statusPriority: Record<string, number> = {
+          'PENDING': 1,
+          'PAID': 2,
+          'EXPIRED': 3,
+          'CANCELLED': 4,
+        };
+        const priorityA = statusPriority[a.status] || 5;
+        const priorityB = statusPriority[b.status] || 5;
+        if (priorityA !== priorityB) {
+          return priorityA - priorityB;
+        }
+      }
+      // Within each status group (or when filtered), sort by recency
+      return compareNewestFirst(a, b);
+    });
+    
     if (after) invoices = invoices.filter((inv) => isAfterCursor(inv, after));
 
     return invoices.slice(offset, offset + limit);
