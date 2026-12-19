@@ -35,6 +35,16 @@ is safe to call on every read, request retry or replay: the second call returns
 the existing notification. Because expiry happens inside storage, it is noticed
 the first time the invoice is read afterwards.
 
+Each in-app emission also records a recipient-scoped delivery receipt. A failed
+attempt can be retried under the same key with a monotonically increasing
+attempt number; a delivered or acknowledged event is instead recorded as
+`duplicate_suppressed`. Only delivered receipts can be acknowledged, and
+acknowledging one twice preserves its original timestamp. Receipt lookups and
+acknowledgment return no result for another recipient. Both notification and
+receipt stores are currently in process memory, so a restart loses them and a
+replay can recreate the notification and receipt; this is not cross-instance
+exactly-once delivery.
+
 ## API
 
 All routes take the wallet as `recipient` (query or JSON body).
@@ -54,3 +64,8 @@ Storage is in-process memory, matching the audit trail: notifications are lost
 on restart and are per-instance. Emission is idempotent, so a persistent store
 can replace `MemoryNotificationStore` without changing callers. No migration or
 new configuration is required.
+
+The receipt hash covers the receipt identity, delivery state, timestamp, and
+attempt. It is a tamper-evident checksum, not a signature proving who issued
+the receipt. Roll back by reverting the service change; no persistent schema
+change or data migration is involved.

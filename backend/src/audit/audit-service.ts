@@ -107,6 +107,39 @@ export function hashEvent(event: Omit<AuditEvent, 'hash'>): string {
 }
 
 /**
+ * Deterministic comparator for `AuditEvent` lists.
+ *
+ * Primary key:  `timestamp` (ISO-8601 string, compared as epoch ms).
+ * Secondary key: `id` (UUID string, lexicographic).
+ *
+ * Pass a negative multiplier to reverse the direction:
+ *   - `compareAuditEvents(a, b, -1)` → newest first
+ *   - `compareAuditEvents(a, b, +1)` → oldest first (chronological)
+ *
+ * Using both keys guarantees a **total order** that is input-order independent:
+ * two events that share the same millisecond timestamp are separated by their
+ * UUIDs, so shuffling the input before sorting always produces the same result.
+ * This is the same contract as `compareNewestFirst` in `invoice-cursor.ts` and
+ * the `compare` function in `activity-timeline.ts`.
+ */
+export function compareAuditEvents(
+  a: AuditEvent,
+  b: AuditEvent,
+  direction: 1 | -1 = 1,
+): number {
+  const tA = new Date(a.timestamp).getTime();
+  const tB = new Date(b.timestamp).getTime();
+  const safeA = Number.isFinite(tA) ? tA : 0;
+  const safeB = Number.isFinite(tB) ? tB : 0;
+  const byTime = (safeA - safeB) * direction;
+  if (byTime !== 0) return byTime;
+  // Tiebreak by id so the order is total and stable across pages.
+  const idA = a.id ?? '';
+  const idB = b.id ?? '';
+  return (idA < idB ? -1 : idA > idB ? 1 : 0) * direction;
+}
+
+/**
  * In-memory bounded audit event repository with O(1) insertion and indexed lookups.
  */
 export class MemoryAuditStore {
@@ -199,12 +232,19 @@ export class MemoryAuditStore {
     const list = ids
       .map((id) => this.eventsById.get(id))
       .filter((e): e is AuditEvent => Boolean(e));
-    return list.reverse();
+    // Sort newest first by (timestamp DESC, id DESC) so the result is
+    // deterministic regardless of insertion order. The previous .reverse()
+    // depended on events being appended in wall-clock order, which breaks
+    // after deferred ledger drains, backfills, or replay (#598).
+    return list.sort((a, b) => compareAuditEvents(a, b, -1));
   }
 
   queryEvents(filter: AuditFilter = {}): AuditQueryResult {
-    // Reverse events copy so most recent comes first by default
-    let result = [...this.events].reverse();
+    // Sort by (timestamp DESC, id DESC) so the most recent event comes first
+    // by event time, not by insertion order. The previous [...].reverse() was
+    // fragile: insertion order diverges from event time after deferred ledger
+    // drains or any out-of-order append (#598).
+    let result = [...this.events].sort((a, b) => compareAuditEvents(a, b, -1));
 
     if (filter.action) {
       result = result.filter((e) => e.action === filter.action);
@@ -240,9 +280,14 @@ export class MemoryAuditStore {
     };
   }
 
-  /** Every retained event, oldest first: the input to projection replay (#290). O(E). */
+  /** Every retained event, oldest first by event timestamp: the input to projection replay (#290). O(E log E). */
   listChronological(): AuditEvent[] {
-    return [...this.events];
+    // Sort ascending (oldest first) by (timestamp ASC, id ASC) so projection
+    // replay and versioned-event-replay always process events in event-time
+    // order, not insertion order. The previous [...this.events] copy relied on
+    // events being appended in wall-clock order, which breaks after deferred
+    // ledger drains or any out-of-order append (#598).
+    return [...this.events].sort((a, b) => compareAuditEvents(a, b, 1));
   }
 
   clear(): void {

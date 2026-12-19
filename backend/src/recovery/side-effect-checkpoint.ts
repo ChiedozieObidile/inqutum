@@ -111,7 +111,7 @@ export class CheckpointInDoubtError extends Error {
 
 export class CheckpointKeyReusedError extends Error {
   constructor(readonly checkpoint: Checkpoint) {
-    super(`Idempotency key ${checkpoint.key} was already used for a different request`);
+    super(`Idempotency key ${checkpoint.key} was already used for a different operation or request`);
     this.name = 'CheckpointKeyReusedError';
   }
 }
@@ -204,7 +204,9 @@ export async function runWithCheckpoint<T>(
   const outcome = await store.claim(options.key, options.effect, fingerprint, now, staleBefore);
   if (!outcome.claimed) {
     const { checkpoint } = outcome;
-    if (checkpoint.fingerprint !== fingerprint) throw new CheckpointKeyReusedError(checkpoint);
+    if (checkpoint.effect !== options.effect || checkpoint.fingerprint !== fingerprint) {
+      throw new CheckpointKeyReusedError(checkpoint);
+    }
     if (checkpoint.state === 'succeeded') return checkpoint.result as T;
     if (checkpoint.state === 'in_doubt') throw new CheckpointInDoubtError(checkpoint);
     throw new CheckpointInProgressError(checkpoint);
@@ -256,7 +258,12 @@ export class MemoryCheckpointStore implements CheckpointStore {
   async claim(key: string, effect: string, fingerprint: string | null, now: Date, staleBefore: Date): Promise<ClaimOutcome> {
     const existing = this.checkpoints.get(key);
     const stale = existing?.state === 'started' && Date.parse(existing.updatedAt) < staleBefore.getTime();
-    if (existing && ((existing.state !== 'failed' && !stale) || existing.fingerprint !== fingerprint)) {
+    if (
+      existing &&
+      ((existing.state !== 'failed' && !stale) ||
+        existing.effect !== effect ||
+        existing.fingerprint !== fingerprint)
+    ) {
       return { claimed: false, checkpoint: clone(existing) };
     }
     const checkpoint: Checkpoint = {
@@ -357,7 +364,8 @@ export class PostgresCheckpointStore implements CheckpointStore {
        ON CONFLICT (key) DO UPDATE
          SET state = 'started', attempt = side_effect_checkpoints.attempt + 1,
              result = NULL, error = NULL, updated_at = $3
-         WHERE side_effect_checkpoints.fingerprint IS NOT DISTINCT FROM $5
+         WHERE side_effect_checkpoints.effect = $2
+           AND side_effect_checkpoints.fingerprint IS NOT DISTINCT FROM $5
            AND (side_effect_checkpoints.state = 'failed'
              OR (side_effect_checkpoints.state = 'started' AND side_effect_checkpoints.updated_at < $4))
        RETURNING ${COLUMNS}, (SELECT state FROM prior) AS prior_state`,

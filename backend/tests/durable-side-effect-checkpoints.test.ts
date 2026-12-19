@@ -89,6 +89,24 @@ describe('Durable checkpoint operator resolution (#473)', () => {
     );
   });
 
+  it('authorization path: an idempotency key cannot replay a different effect', async () => {
+    const store = new MemoryCheckpointStore();
+    await runWithCheckpoint(
+      store,
+      { key: 'shared-key', effect: 'email.send', fingerprint: 'same-payload' },
+      async () => 'email-result'
+    );
+
+    await assert.rejects(
+      runWithCheckpoint(
+        store,
+        { key: 'shared-key', effect: 'payment.send', fingerprint: 'same-payload' },
+        async () => 'payment-result'
+      ),
+      /different operation or request/
+    );
+  });
+
   it('list filters checkpoints by state, effect, and limit', async () => {
     const store = new MemoryCheckpointStore();
     await runWithCheckpoint(store, { key: 'k-ok', effect: 'email.send', now: () => T0 }, async () => 'ok');
@@ -169,6 +187,7 @@ describe('PostgresCheckpointStore SQL contract (#473)', () => {
     const claim = await pgStore.claim('k-1', 'email.send', 'fp', T0, T0);
     assert.equal(claim.claimed, true);
     assert.equal(claim.checkpoint.key, 'k-1');
+    assert.ok(queries[0].sql.includes('side_effect_checkpoints.effect = $2'));
 
     const listed = await pgStore.list({ state: 'in_doubt', effect: 'email.send', limit: 10 });
     assert.equal(listed.length, 1);
