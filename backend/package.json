@@ -21,6 +21,8 @@
     "start:mvp": "tsx src/server-mvp.ts",
     "start:mvp:prod": "node dist/server-mvp.js",
     "deploy:smoke": "node ../scripts/deploy-smoke.mjs",
+    "verify:rollback": "tsx scripts/verify-rollback.ts",
+    "preview:policy-diff": "tsx scripts/preview-policy-diff.ts",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:validate": "tsx src/db/validate-restore.ts",
     "db:validate-snapshot": "tsx src/db/validate-snapshot-restore.ts",
