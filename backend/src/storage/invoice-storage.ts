@@ -37,7 +37,17 @@ export interface StoredInvoice {
   paidAt?: Date;
   expiresAt: Date;
   metadata?: any;
+  /** Schema version stamp. Absent on records created before versioning. */
+  _schemaVersion?: string;
+  /** Optimistic concurrency token. Incremented on every state change. */
+  version?: number;
 }
+
+/** Editable, non-financial invoice fields the conflict resolver may merge (#522). */
+export type InvoiceEditableFields = Pick<
+  StoredInvoice,
+  'description' | 'customerName' | 'customerEmail' | 'sellerName' | 'sellerEmail' | 'metadata' | 'expiresAt'
+>;
 
 export interface PayerInfo {
   payerName?: string;
@@ -73,12 +83,22 @@ export interface InvoiceStorage {
     offset?: number,
     after?: InvoiceCursor
   ): Promise<StoredInvoice[]>;
-  cancelInvoice(id: string): Promise<StoredInvoice>;
+  cancelInvoice(id: string, expectedVersion?: number): Promise<StoredInvoice>;
+  /**
+   * Apply an already-merged editable-field delta to a PENDING invoice (#522).
+   * Bumps `version`; the same optimistic-concurrency contract as cancel.
+   */
+  updateInvoice(
+    id: string,
+    changes: Partial<InvoiceEditableFields>,
+    expectedVersion?: number
+  ): Promise<StoredInvoice>;
   markAsPaid(
     id: string,
     txHash: string,
     payerPublicKey: string,
-    payerInfo?: PayerInfo
+    payerInfo?: PayerInfo,
+    expectedVersion?: number
   ): Promise<StoredInvoice>;
   getInvoiceStats(sellerPublicKey: string): Promise<InvoiceStats[]>;
   /** Explicit maintenance hook; reads also apply this transition lazily. */
@@ -88,6 +108,8 @@ export interface InvoiceStorage {
    * at or before `cutoff`. Must not apply the lazy expiry transition.
    */
   findOverduePendingInvoices(cutoff: Date, limit: number): Promise<OverduePendingInvoices>;
+  /** Retrieve all stored invoices for operations, diagnostics, and policy simulations */
+  getAllInvoices?(filter?: { status?: string }): Promise<StoredInvoice[]>;
 
   // Audit trail methods
   recordAuditEvent?(event: Omit<AuditEvent, 'id' | 'timestamp'> & { timestamp?: string }): Promise<AuditEvent>;

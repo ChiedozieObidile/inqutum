@@ -9,6 +9,7 @@ import PayMemoBlock from '@/components/PayMemoBlock';
 import PayVerifyPanel from '@/components/PayVerifyPanel';
 import PayProofPanel from '@/components/PayProofPanel';
 import PayMonitorPanel from '@/components/PayMonitorPanel';
+import PayStatusRegion from '@/components/PayStatusRegion';
 import QRCodeDisplay from '@/components/QRCodeDisplay';
 import PaymentButton from '@/components/PaymentButton';
 import WalletConnect from '@/components/WalletConnect';
@@ -53,14 +54,17 @@ export default function PaymentPage() {
   const copy = async (value: string, label: string) => {
     if (await copyToClipboard(value)) toast.success(`${label} copied`);
   };
-  const download = () => {
-    openInvoicePDF(invoice);
-    toast.success('Opening payment proof');
+  const reportExport = (result: ReturnType<typeof openInvoicePDF>, success: string) => {
+    if (result.ok) {
+      toast.success(success);
+      return;
+    }
+    toast.error(result.message, {
+      description: result.retryable ? result.recoveryAction : undefined,
+    });
   };
-  const email = () => {
-    if (!invoice.customerEmail) return toast.error('No client email on this invoice');
-    shareInvoiceByEmail(invoice);
-  };
+  const download = () => reportExport(openInvoicePDF(invoice), 'Opening payment proof');
+  const email = () => reportExport(shareInvoiceByEmail(invoice), 'Opening email');
 
   return (
     <main id="main-content" className="min-h-screen bg-logo-pattern relative py-8 sm:py-12 px-4">
@@ -70,6 +74,7 @@ export default function PaymentPage() {
         onDisconnect={() => page.setWallet(null)}
       />
       <div className="max-w-4xl mx-auto relative z-10 pt-20">
+        <PayStatusRegion state={page.paymentState} />
         {page.loadError && (
           <div className="mb-6">
             <ApiErrorState message={page.loadError} onRetry={() => void page.reload()} compact />
@@ -162,8 +167,9 @@ export default function PaymentPage() {
                 <PayVerifyPanel
                   txHash={page.txHash}
                   verifying={page.verifying}
+                  error={page.verifyError}
                   onChange={page.setTxHash}
-                  onVerify={() => void page.verify()}
+                  onVerify={page.verify}
                 />
               </>
             )}

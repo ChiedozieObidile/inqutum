@@ -5,6 +5,22 @@ import {
   DOMAIN_ERROR_TAXONOMY,
   classifyError,
 } from '../errors/error-taxonomy';
+import { redactErrorMessage } from '../security/redaction';
+import {
+  PROBLEM_CONTENT_TYPE,
+  toProblemDetails,
+  sendProblemDetails,
+  problemTypeUri,
+  type ProblemDetails,
+} from '../errors/problem-details';
+
+export {
+  PROBLEM_CONTENT_TYPE,
+  toProblemDetails,
+  sendProblemDetails,
+  problemTypeUri,
+  type ProblemDetails,
+};
 
 // Shared response envelope used by both the MVP and the Postgres server.
 // Both servers send the same success/failure shape so clients stay
@@ -27,6 +43,8 @@ export interface ApiSuccess<T> {
   message?: string;
   pagination?: ApiPagination;
   correlationId?: string;
+  /** Schema version of the data payload, when applicable. */
+  apiVersion?: string;
 }
 
 export interface ApiFailure {
@@ -36,6 +54,10 @@ export interface ApiFailure {
   category?: ErrorCategory;
   retryable?: boolean;
   recoveryAction?: string;
+  /** Ordered remediation steps for the code (issue #303); see docs/ERRORS.md. */
+  remediation?: string[];
+  /** Structured, non-sensitive diagnostic fields for validation failures. */
+  details?: Record<string, unknown>;
   correlationId?: string;
   timestamp?: string;
 }
@@ -44,7 +66,7 @@ export type ApiResponse<T> = ApiSuccess<T> | ApiFailure;
 
 export function apiSuccess<T>(
   data: T,
-  extra?: { message?: string; pagination?: ApiPagination; correlationId?: string }
+  extra?: { message?: string; pagination?: ApiPagination; correlationId?: string; apiVersion?: string }
 ): ApiSuccess<T> {
   const body: ApiSuccess<T> = { success: true, data };
 
@@ -57,6 +79,9 @@ export function apiSuccess<T>(
   if (extra?.correlationId) {
     body.correlationId = extra.correlationId;
   }
+  if (extra?.apiVersion) {
+    body.apiVersion = extra.apiVersion;
+  }
 
   return body;
 }
@@ -68,6 +93,7 @@ export function apiFailure(
     category?: ErrorCategory;
     retryable?: boolean;
     recoveryAction?: string;
+    details?: Record<string, unknown>;
     correlationId?: string;
   }
 ): ApiFailure {
@@ -76,11 +102,13 @@ export function apiFailure(
 
   return {
     success: false,
-    error,
+    error: redactErrorMessage(error),
     ...(code ? { code: code as VerificationCode } : {}),
     category: extra?.category || taxonomy?.category,
     retryable: extra?.retryable !== undefined ? extra.retryable : taxonomy?.retryable,
     recoveryAction: extra?.recoveryAction || taxonomy?.recoveryAction,
+    ...(taxonomy?.remediation?.length ? { remediation: taxonomy.remediation } : {}),
+    ...(extra?.details ? { details: extra.details } : {}),
     ...(extra?.correlationId ? { correlationId: extra.correlationId } : {}),
     timestamp: new Date().toISOString(),
   };
@@ -90,7 +118,7 @@ export function sendSuccess<T>(
   res: Response,
   status: number,
   data: T,
-  extra?: { message?: string; pagination?: ApiPagination; correlationId?: string }
+  extra?: { message?: string; pagination?: ApiPagination; correlationId?: string; apiVersion?: string }
 ): void {
   const corrId = extra?.correlationId || (res.req as any)?.correlationId;
   res.status(status).json(apiSuccess(data, { ...extra, correlationId: corrId }));
@@ -118,19 +146,20 @@ export function sendFailure(
         ? error.message
         : classified.userSafeMessage);
 
-    res.status(status || classified.httpStatus).json(
-      apiFailure(message, {
-        code: classified.code,
-        category: classified.category,
-        retryable: classified.retryable,
-        recoveryAction: classified.recoveryAction,
-        correlationId: corrId,
-      })
-    );
+    const body = apiFailure(message, {
+      code: classified.code,
+      category: classified.category,
+      retryable: classified.retryable,
+      recoveryAction: classified.recoveryAction,
+      correlationId: corrId,
+    });
+    // RFC 7807: failures use application/problem+json
+    sendProblemDetails(res, status || classified.httpStatus, body);
     return;
   }
 
-  res.status(status).json(apiFailure(error, { ...extra, correlationId: corrId }));
+  const body = apiFailure(error, { ...extra, correlationId: corrId });
+  sendProblemDetails(res, status, body);
 }
 
 export function sendVerificationFailure(
@@ -143,20 +172,24 @@ export function sendVerificationFailure(
   const corrId = correlationId || (res.req as any)?.correlationId;
   const taxonomy = DOMAIN_ERROR_TAXONOMY[code];
 
-  res.status(status).json({
-    success: false,
+  const body = {
+    success: false as const,
     code,
-    error,
+    error: redactErrorMessage(error),
     ...(taxonomy
       ? {
           category: taxonomy.category,
           retryable: taxonomy.retryable,
           recoveryAction: taxonomy.recoveryAction,
+          ...(taxonomy.remediation?.length ? { remediation: taxonomy.remediation } : {}),
         }
       : {}),
     ...(corrId ? { correlationId: corrId } : {}),
     timestamp: new Date().toISOString(),
-  });
+  };
+
+  // RFC 7807: set application/problem+json and include full ProblemDetails fields
+  sendProblemDetails(res, status, body);
 }
 
 export default {

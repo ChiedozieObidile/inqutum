@@ -14,6 +14,7 @@ import { INVOICE_STATUSES, type InvoiceStatus, type InvoiceStorage, type StoredI
 import { decodeInvoiceCursor, encodeInvoiceCursor } from '../storage/invoice-cursor';
 import { STELLAR_NETWORK } from '../config/stellar';
 import {
+  VERIFICATION_CONTRACT_VERSION,
   VERIFICATION_MESSAGES,
   checkInvoiceIsPayable,
   checkPayerInfo,
@@ -24,12 +25,32 @@ import { simulationAllowed } from '../config/runtime';
 import { metrics } from '../observability/telemetry';
 import { exportAuditEvents, AuditAction } from '../audit/audit-service';
 import { classifyError } from '../errors/error-taxonomy';
+import { ConflictError } from '../concurrency/optimistic-lock';
+import {
+  ConflictResolverError,
+  ImmutableFieldConflictError,
+  TerminalStatusConflictError,
+  UnauthorizedEditError,
+  resolveMultiClientConflict,
+} from '../concurrency/conflict-resolver';
+import { invoiceLockManager } from '../concurrency/lock-manager';
 import { safeFrontendOrigin } from '../security/content-safety';
+import {
+  CheckpointInDoubtError,
+  CheckpointInProgressError,
+  CheckpointKeyReusedError,
+} from '../recovery/side-effect-checkpoint';
 import { NotificationService, notificationService } from '../notifications/notification-service';
+import { EmailService, emailService, EmailTemplateType } from '../services/email.service';
 import type { VerificationCode } from '../services/payment-verification';
+import { DegradedModeService, degradedModeService } from '../ops/degraded-mode.service';
 
 /** Kept explicit so clients can tune polling without duplicating backend policy. */
 export const PAYMENT_STATUS_POLL_INTERVAL_MS = 3000;
+
+/** Invoice list page size bounds; the effective value is echoed in `pagination.limit`. */
+export const DEFAULT_INVOICE_PAGE_LIMIT = 50;
+export const MAX_INVOICE_PAGE_LIMIT = 200;
 
 /** Only the part of the Stellar service the verify handler needs. */
 export interface TransactionLookup {
@@ -45,6 +66,10 @@ export interface InvoiceHandlerOptions {
   stellar?: TransactionLookup;
   /** Defaults to the process-wide notification service. */
   notifications?: NotificationService;
+  /** Defaults to the process-wide email service. */
+  emailService?: EmailService;
+  /** Degraded mode service for unavailable dependencies. */
+  degradedMode?: DegradedModeService;
 }
 
 export interface InvoiceHandlers {
@@ -53,6 +78,7 @@ export interface InvoiceHandlers {
   getInvoices(req: Request, res: Response): Promise<void>;
   getPaymentInfo(req: Request, res: Response): Promise<void>;
   cancelInvoice(req: Request, res: Response): Promise<void>;
+  updateInvoice(req: Request, res: Response): Promise<void>;
   verifyPayment(req: Request, res: Response): Promise<void>;
   getStats(req: Request, res: Response): Promise<void>;
   simulatePayment(req: Request, res: Response): Promise<void>;
@@ -61,6 +87,8 @@ export interface InvoiceHandlers {
   exportAuditTrail(req: Request, res: Response): Promise<void>;
   getObservabilityMetrics(req: Request, res: Response): Promise<void>;
   getPrometheusMetrics(req: Request, res: Response): Promise<void>;
+  getEmailPreview(req: Request, res: Response): Promise<void>;
+  sendInvoiceEmail(req: Request, res: Response): Promise<void>;
 }
 
 /**
@@ -92,6 +120,8 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
   const { storage } = options;
   const stellar: TransactionLookup = options.stellar || stellarService;
   const notifications = options.notifications ?? notificationService;
+  const emails = options.emailService ?? emailService;
+  const degradedMode = options.degradedMode ?? degradedModeService;
 
   // Notifications are a side effect: a failure here must never fail the request.
   const safely = (label: string, fn: () => unknown) => {
@@ -145,6 +175,11 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
     async createInvoice(req: Request, res: Response) {
       const start = performance.now();
       const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
+
+      const degradedCheck = await degradedMode.checkCapability('invoice.create');
+      if (!degradedCheck.allowed && degradedCheck.fallback) {
+        return degradedMode.sendDegradedResponse(res, degradedCheck, corrId);
+      }
 
       try {
         const validatedData = createInvoiceSchema.parse(req.body);
@@ -204,6 +239,16 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
           stellarQrCode: payment.stellarQrCode,
         });
       } catch (error: any) {
+        const dbFallback = degradedMode.classifyUpstreamError('postgres', 'invoice.create', error);
+        if (dbFallback) {
+          degradedMode.sendDegradedResponse(
+            res,
+            { capability: 'invoice.create', allowed: false, fallback: dbFallback },
+            corrId
+          );
+          return;
+        }
+
         const duration = performance.now() - start;
         logError('Create invoice error:', error);
         const classified = classifyError(error);
@@ -228,6 +273,11 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
     async getInvoice(req: Request, res: Response) {
       const start = performance.now();
       const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
+
+      const degradedCheck = await degradedMode.checkCapability('invoice.read');
+      if (!degradedCheck.allowed && degradedCheck.fallback) {
+        return degradedMode.sendDegradedResponse(res, degradedCheck, corrId);
+      }
 
       try {
         const invoice = await storage.getInvoiceById(req.params.id);
@@ -261,8 +311,21 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
         });
 
         syncNotifications(invoice);
+        if (invoice.version !== undefined && typeof res.setHeader === 'function') {
+          res.setHeader('ETag', String(invoice.version));
+        }
         sendSuccess(res, 200, invoice);
       } catch (error: any) {
+        const dbFallback = degradedMode.classifyUpstreamError('postgres', 'invoice.read', error);
+        if (dbFallback) {
+          degradedMode.sendDegradedResponse(
+            res,
+            { capability: 'invoice.read', allowed: false, fallback: dbFallback },
+            corrId
+          );
+          return;
+        }
+
         const duration = performance.now() - start;
         logError('Get invoice error:', error);
         const classified = classifyError(error);
@@ -287,6 +350,11 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
     async getInvoices(req: Request, res: Response) {
       const start = performance.now();
       const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
+
+      const degradedCheck = await degradedMode.checkCapability('invoice.read');
+      if (!degradedCheck.allowed && degradedCheck.fallback) {
+        return degradedMode.sendDegradedResponse(res, degradedCheck, corrId);
+      }
 
       try {
         const { sellerPublicKey } = req.query;
@@ -330,18 +398,22 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
           return sendFailure(res, 400, invalid.message, { code: invalid.code, correlationId: corrId });
         }
 
-        const limit = toPositiveInt(req.query.limit, 50);
+        // Clamped so a page is never empty-but-"hasMore" (limit=0) or unbounded.
+        const limit = Math.min(
+          Math.max(toPositiveInt(req.query.limit, DEFAULT_INVOICE_PAGE_LIMIT), 1),
+          MAX_INVOICE_PAGE_LIMIT
+        );
         // A cursor fully positions the page; offset only applies to legacy offset paging.
         const offset = after ? 0 : toPositiveInt(req.query.offset, 0);
 
         // Fetch one extra row to learn whether another page exists.
-        const rows = await storage.getInvoicesBySeller(
+        const rows = (await storage.getInvoicesBySeller(
           sellerPublicKey as string,
           status,
           limit + 1,
           offset,
           after ?? undefined
-        );
+        )).filter((row) => row.sellerPublicKey === sellerPublicKey);
         const hasMore = rows.length > limit;
         const invoices = rows.slice(0, limit);
         const last = invoices[invoices.length - 1];
@@ -363,6 +435,16 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
           pagination: { limit, offset, total: invoices.length, nextCursor, hasMore },
         });
       } catch (error: any) {
+        const dbFallback = degradedMode.classifyUpstreamError('postgres', 'invoice.read', error);
+        if (dbFallback) {
+          degradedMode.sendDegradedResponse(
+            res,
+            { capability: 'invoice.read', allowed: false, fallback: dbFallback },
+            corrId
+          );
+          return;
+        }
+
         const duration = performance.now() - start;
         logError('Get invoices error:', error);
         const classified = classifyError(error);
@@ -450,8 +532,9 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
       const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
 
       try {
+        const expectedVersion = req.body?.version ?? (req.headers && req.headers['if-match'] ? Number(req.headers['if-match']) : undefined);
         const originalInvoice = await storage.getInvoiceById(req.params.id);
-        const invoice = await storage.cancelInvoice(req.params.id);
+        const invoice = await storage.cancelInvoice(req.params.id, expectedVersion);
 
         // Record audit trail event
         if (storage.recordAuditEvent) {
@@ -493,6 +576,23 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
         sendSuccess(res, 200, invoice);
       } catch (error: any) {
         const duration = performance.now() - start;
+
+        if (error instanceof ConflictError) {
+          metrics.recordOperation({
+            operation: 'invoice.cancel',
+            actor_type: 'seller',
+            result: 'failure',
+            latency_ms: duration,
+            correlation_id: corrId,
+            http_status: 409,
+            error_code: 'CONFLICT',
+          });
+          return sendFailure(res, 409, error.message, {
+            code: 'CONFLICT',
+            correlationId: corrId,
+          });
+        }
+
         logError('Cancel invoice error:', error);
         const classified = classifyError(error);
 
@@ -513,12 +613,196 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
       }
     },
 
-    async verifyPayment(req: Request, res: Response) {
+    /**
+     * Concurrent-edit safe invoice update (#522). The client sends the snapshot
+     * version it based its edit on (`baseVersion`), its patch (`changes`), and
+     * optionally the base snapshot fields it observed (`base`). The request is
+     * authorized only for the invoice's own seller wallet; the deterministic
+     * three-way merge in resolveMultiClientConflict decides every field, and the
+     * storage layer re-checks the optimistic version so a concurrent write that
+     * lands in between is rejected with 409 instead of silently lost.
+     */
+    async updateInvoice(req: Request, res: Response) {
       const start = performance.now();
       const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
 
       try {
-        const { id } = req.params;
+        const STRATEGIES = ['AUTO_MERGE', 'SERVER_WINS', 'CLIENT_WINS', 'STRICT'];
+        const strategy = req.body?.strategy === undefined || req.body.strategy === null ? 'AUTO_MERGE' : req.body.strategy;
+        if (!STRATEGIES.includes(strategy)) {
+          return sendFailure(res, 400, 'strategy must be one of AUTO_MERGE, SERVER_WINS, CLIENT_WINS, STRICT', {
+            code: 'VALIDATION_FAILED',
+            correlationId: corrId,
+          });
+        }
+        const changes = req.body?.changes;
+        if (!changes || typeof changes !== 'object' || Array.isArray(changes)) {
+          return sendFailure(res, 400, 'changes must be an object of invoice fields to edit', {
+            code: 'VALIDATION_FAILED',
+            correlationId: corrId,
+          });
+        }
+
+        const server = await storage.getInvoiceById(req.params.id);
+        if (!server) {
+          return sendFailure(res, 404, 'Invoice not found', { code: 'INVOICE_NOT_FOUND', correlationId: corrId });
+        }
+
+        const sellerPublicKey = typeof req.body?.sellerPublicKey === 'string' ? req.body.sellerPublicKey : '';
+        if (!sellerPublicKey || sellerPublicKey !== server.sellerPublicKey) {
+          metrics.recordOperation({
+            operation: 'invoice.update',
+            actor_type: 'seller',
+            result: 'failure',
+            latency_ms: performance.now() - start,
+            correlation_id: corrId,
+            http_status: 403,
+            error_code: 'UNAUTHORIZED_SELLER',
+          });
+          return sendFailure(res, 403, 'Only the invoice seller may edit this invoice', {
+            code: 'UNAUTHORIZED_SELLER',
+            correlationId: corrId,
+          });
+        }
+
+        // Base snapshot the client edited against: any base fields it echoes are
+        // overlaid on the current server truth; a missing base falls back to the
+        // server state, so every client change is then a clean merge.
+        const echoed = req.body?.base && typeof req.body.base === 'object' && !Array.isArray(req.body.base) ? req.body.base : {};
+        const base: StoredInvoice = { ...server, ...echoed, version: server.version };
+        if (Number.isSafeInteger(req.body?.baseVersion) && (req.body.baseVersion as number) >= 1) {
+          base.version = req.body.baseVersion as number;
+        }
+
+        const result = resolveMultiClientConflict(base, server, changes, {
+          strategy: strategy as any,
+          actorId: sellerPublicKey,
+          actorRole: 'SELLER',
+          clientTimestamp: Number.isFinite(Number(req.body?.clientTimestamp)) ? Number(req.body.clientTimestamp) : undefined,
+        });
+
+        if (result.unresolvedFields.length > 0) {
+          metrics.recordOperation({
+            operation: 'invoice.update',
+            actor_type: 'seller',
+            result: 'failure',
+            latency_ms: performance.now() - start,
+            correlation_id: corrId,
+            http_status: 409,
+            error_code: 'CONFLICT',
+          });
+          return sendFailure(res, 409, 'Concurrent edits to the same fields could not be merged automatically; re-read the invoice and retry', {
+            code: 'CONFLICT',
+            correlationId: corrId,
+            details: { unresolvedFields: result.unresolvedFields },
+          });
+        }
+
+        const merged = result.mergedInvoice!;
+        const delta: Record<string, unknown> = {};
+        for (const field of ['description', 'customerName', 'customerEmail', 'sellerName', 'sellerEmail', 'metadata', 'expiresAt']) {
+          if (Object.prototype.hasOwnProperty.call(changes, field)) {
+            delta[field] = (merged as any)[field];
+          }
+        }
+
+        const expectedVersion = Number.isSafeInteger(req.body?.expectedVersion) ? req.body.expectedVersion : server.version;
+        const updated = await storage.updateInvoice(req.params.id, delta, expectedVersion);
+
+        if (storage.recordAuditEvent) {
+          try {
+            await storage.recordAuditEvent({
+              action: 'INVOICE_UPDATED',
+              actor: { type: 'seller', id: sellerPublicKey, ip: req.ip, userAgent: getUserAgent(req) },
+              scope: { entityType: 'invoice', entityId: updated.id },
+              reason: 'Seller edited invoice via deterministic conflict resolution',
+              beforeState: server,
+              afterState: updated,
+              metadata: {
+                strategy: result.summary ? strategy : strategy,
+                resolvedFields: result.resolvedFields.map((f) => f.field),
+                conflictsMerged: result.hasConflicts,
+                baseVersion: result.baseVersion,
+                serverVersion: result.serverVersion,
+                newVersion: result.newVersion,
+              },
+              correlationId: corrId,
+            });
+          } catch (auditErr) {
+            console.error('Audit log error on invoice update:', auditErr);
+          }
+        }
+
+        syncNotifications(updated);
+        if (updated.version !== undefined && typeof res.setHeader === 'function') {
+          res.setHeader('ETag', String(updated.version));
+        }
+        sendSuccess(res, 200, {
+          invoice: updated,
+          resolution: {
+            resolvedFields: result.resolvedFields,
+            hasConflicts: result.hasConflicts,
+            baseVersion: result.baseVersion,
+            serverVersion: result.serverVersion,
+            newVersion: result.newVersion,
+          },
+        });
+      } catch (error: any) {
+        const duration = performance.now() - start;
+
+        if (error instanceof ImmutableFieldConflictError) {
+          return sendFailure(res, error.httpStatus, error.message, { code: 'IMMUTABLE_FIELD_CONFLICT', correlationId: corrId });
+        }
+        if (error instanceof TerminalStatusConflictError) {
+          return sendFailure(res, error.httpStatus, error.message, { code: 'TERMINAL_STATUS_CONFLICT', correlationId: corrId });
+        }
+        if (error instanceof UnauthorizedEditError) {
+          return sendFailure(res, error.httpStatus, error.message, { code: 'UNAUTHORIZED_EDIT', correlationId: corrId });
+        }
+        if (error instanceof ConflictResolverError) {
+          return sendFailure(res, error.httpStatus, error.message, { code: 'CONFLICT', correlationId: corrId });
+        }
+        if (error instanceof ConflictError) {
+          metrics.recordOperation({
+            operation: 'invoice.update',
+            actor_type: 'seller',
+            result: 'failure',
+            latency_ms: duration,
+            correlation_id: corrId,
+            http_status: 409,
+            error_code: 'CONFLICT',
+          });
+          return sendFailure(res, 409, error.message, { code: 'CONFLICT', correlationId: corrId });
+        }
+
+        logError('Update invoice error:', error);
+        const classified = classifyError(error);
+        metrics.recordOperation({
+          operation: 'invoice.update',
+          actor_type: 'seller',
+          result: 'failure',
+          latency_ms: duration,
+          correlation_id: corrId,
+          http_status: 400,
+          error_code: classified.code,
+        });
+        sendFailure(res, 400, error.message || 'Failed to update invoice', { code: classified.code, correlationId: corrId });
+      }
+    },
+
+    async verifyPayment(req: Request, res: Response) {
+      const start = performance.now();
+      const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
+
+      const degradedCheck = await degradedMode.checkCapability('payment.verify');
+      if (!degradedCheck.allowed && degradedCheck.fallback) {
+        return degradedMode.sendDegradedResponse(res, degradedCheck, corrId);
+      }
+
+      const { id } = req.params;
+      const releaseLock = await invoiceLockManager.acquire(id);
+
+      try {
         const { network } = req.body || {};
 
         metrics.recordFunnelStage('payment_initiated');
@@ -591,6 +875,18 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
         try {
           txDetails = await stellar.getTransaction(hashCheck.value);
         } catch (error: any) {
+          const upstreamFallback = degradedMode.classifyUpstreamError('stellar_horizon', 'payment.verify', error);
+          if (upstreamFallback) {
+            logError(`Verify payment Horizon degradation detected (${upstreamFallback.code}):`, error);
+            degradedMode.recordFailure('stellar_horizon', error.message);
+            degradedMode.sendDegradedResponse(
+              res,
+              { capability: 'payment.verify', allowed: false, fallback: upstreamFallback },
+              corrId
+            );
+            return;
+          }
+
           logError('Verify payment lookup error:', error);
           const duration = performance.now() - start;
           metrics.recordOperation({
@@ -643,13 +939,15 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
           return sendVerificationFailure(res, 400, verification.code, verification.error, corrId);
         }
 
+        const paymentExpectedVersion = req.body?.version ?? (req.headers && req.headers['if-match'] ? Number(req.headers['if-match']) : undefined);
         let updatedInvoice: StoredInvoice;
         try {
           updatedInvoice = await storage.markAsPaid(
             id,
             verification.value.txHash,
             verification.value.from,
-            payerCheck.value
+            payerCheck.value,
+            paymentExpectedVersion
           );
         } catch (error) {
           // The payment lookup can cross expiresAt after the first status read.
@@ -735,7 +1033,34 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
           correlationId: corrId,
         });
       } catch (error: any) {
+        const dbFallback = degradedMode.classifyUpstreamError('postgres', 'payment.verify', error);
+        if (dbFallback) {
+          degradedMode.sendDegradedResponse(
+            res,
+            { capability: 'payment.verify', allowed: false, fallback: dbFallback },
+            corrId
+          );
+          return;
+        }
+
         const duration = performance.now() - start;
+
+        if (error instanceof ConflictError) {
+          metrics.recordOperation({
+            operation: 'invoice.verify_payment',
+            actor_type: 'payer',
+            result: 'failure',
+            latency_ms: duration,
+            correlation_id: corrId,
+            http_status: 409,
+            error_code: 'CONFLICT',
+          });
+          return sendFailure(res, 409, error.message, {
+            code: 'CONFLICT',
+            correlationId: corrId,
+          });
+        }
+
         logError('Verify payment error:', error);
         const classified = classifyError(error);
 
@@ -753,6 +1078,8 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
           code: classified.code,
           correlationId: corrId,
         });
+      } finally {
+        releaseLock();
       }
     },
 
@@ -1011,6 +1338,191 @@ export function createInvoiceHandlers(options: InvoiceHandlerOptions): InvoiceHa
       } catch (error: any) {
         logError('Prometheus metrics error:', error);
         res.status(500).send('# Error exporting metrics');
+      }
+    },
+
+    // Email Template Preview for freelancer verification before sending (Issue #36)
+    async getEmailPreview(req: Request, res: Response) {
+      const start = performance.now();
+      const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
+
+      try {
+        const { id } = req.params;
+        const invoice = await storage.getInvoiceById(id);
+
+        if (!invoice) {
+          return sendFailure(res, 404, 'Invoice not found', {
+            code: 'INVOICE_NOT_FOUND',
+            correlationId: corrId,
+          });
+        }
+
+        const templateType =
+          (req.query.type as EmailTemplateType) ||
+          (invoice.status === 'PAID' ? 'payment_proof' : 'payment_request');
+
+        if (templateType === 'payment_proof' && invoice.status !== 'PAID') {
+          return sendFailure(res, 400, 'Payment proof preview is only available for PAID invoices', {
+            code: 'INVOICE_NOT_PAID',
+            correlationId: corrId,
+          });
+        }
+
+        const preview = emails.getPreview(invoice, templateType, { frontendUrl: frontendUrl() });
+        const duration = performance.now() - start;
+
+        metrics.recordOperation({
+          operation: 'invoice.email_preview',
+          actor_type: 'seller',
+          result: 'success',
+          latency_ms: duration,
+          correlation_id: corrId,
+          http_status: 200,
+          metadata: { invoiceId: invoice.id, templateType },
+        });
+
+        sendSuccess(res, 200, preview);
+      } catch (error: any) {
+        logError('Get email preview error:', error);
+        sendFailure(res, 500, error.message || 'Failed to generate email preview', {
+          correlationId: corrId,
+        });
+      }
+    },
+
+    // Secure Email Dispatch using Contextual Escaping (Issue #36)
+    async sendInvoiceEmail(req: Request, res: Response) {
+      const start = performance.now();
+      const corrId = req.correlationId || `req-${Date.now().toString(36)}`;
+
+      const degradedCheck = await degradedMode.checkCapability('notification.send');
+      if (!degradedCheck.allowed && degradedCheck.fallback) {
+        return degradedMode.sendDegradedResponse(res, degradedCheck, corrId);
+      }
+
+      try {
+        const { id } = req.params;
+        const invoice = await storage.getInvoiceById(id);
+
+        if (!invoice) {
+          return sendFailure(res, 404, 'Invoice not found', {
+            code: 'INVOICE_NOT_FOUND',
+            correlationId: corrId,
+          });
+        }
+
+        const templateType =
+          (req.body?.templateType as EmailTemplateType) ||
+          (invoice.status === 'PAID' ? 'payment_proof' : 'payment_request');
+        const recipientEmail = req.body?.recipientEmail || invoice.customerEmail;
+
+        if (!recipientEmail) {
+          return sendFailure(res, 400, 'Recipient email address is required', {
+            code: 'RECIPIENT_EMAIL_REQUIRED',
+            correlationId: corrId,
+          });
+        }
+
+        if (templateType === 'payment_proof' && invoice.status !== 'PAID') {
+          return sendFailure(res, 400, 'Payment proof can only be sent for PAID invoices', {
+            code: 'INVOICE_NOT_PAID',
+            correlationId: corrId,
+          });
+        }
+
+        // Optional retry key (#289); bounded so the checkpoint key fits its column.
+        const idempotencyKey = req.headers?.['idempotency-key'];
+        if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !idempotencyKey || idempotencyKey.length > 200)) {
+          return sendFailure(res, 400, 'Idempotency-Key must be 1-200 characters', {
+            code: 'INVALID_IDEMPOTENCY_KEY',
+            correlationId: corrId,
+          });
+        }
+
+        const result = await emails.sendInvoiceEmail(invoice, templateType, {
+          frontendUrl: frontendUrl(),
+          recipientEmail,
+          idempotencyKey,
+        });
+
+        // Record audit trail event for sent email
+        if (storage.recordAuditEvent) {
+          try {
+            await storage.recordAuditEvent({
+              action: 'EMAIL_SENT' as any,
+              actor: {
+                type: 'seller',
+                id: invoice.sellerPublicKey,
+                ip: req.ip,
+                userAgent: getUserAgent(req),
+              },
+              scope: {
+                entityType: 'invoice',
+                entityId: invoice.id,
+              },
+              reason: `Invoice ${templateType} email dispatched to ${recipientEmail}`,
+              metadata: {
+                messageId: result.messageId,
+                recipient: recipientEmail,
+                templateType,
+                subject: result.subject,
+              },
+              correlationId: corrId,
+            });
+          } catch (auditErr) {
+            console.error('Audit log error on email dispatch:', auditErr);
+          }
+        }
+
+        const duration = performance.now() - start;
+        metrics.recordOperation({
+          operation: 'invoice.send_email',
+          actor_type: 'seller',
+          result: 'success',
+          latency_ms: duration,
+          correlation_id: corrId,
+          http_status: 200,
+          metadata: { invoiceId: invoice.id, templateType, messageId: result.messageId },
+        });
+
+        sendSuccess(res, 200, {
+          messageId: result.messageId,
+          recipient: result.recipient,
+          templateType,
+          sentAt: new Date().toISOString(),
+        });
+      } catch (error: any) {
+        if (error instanceof CheckpointKeyReusedError) {
+          return sendFailure(res, 422, error.message, {
+            code: 'IDEMPOTENCY_KEY_REUSED',
+            category: 'VALIDATION',
+            retryable: false,
+            correlationId: corrId,
+          });
+        }
+        if (error instanceof CheckpointInProgressError || error instanceof CheckpointInDoubtError) {
+          return sendFailure(res, 409, error.message, {
+            code: error instanceof CheckpointInDoubtError ? 'EMAIL_OUTCOME_IN_DOUBT' : 'EMAIL_SEND_IN_PROGRESS',
+            category: 'LIFECYCLE',
+            retryable: error instanceof CheckpointInProgressError,
+            correlationId: corrId,
+          });
+        }
+
+        const emailFallback = degradedMode.classifyUpstreamError('email_provider', 'notification.send', error);
+        if (emailFallback) {
+          degradedMode.sendDegradedResponse(
+            res,
+            { capability: 'notification.send', allowed: false, fallback: emailFallback },
+            corrId
+          );
+          return;
+        }
+
+        logError('Send invoice email error:', error);
+        sendFailure(res, 500, error.message || 'Failed to send invoice email', {
+          correlationId: corrId,
+        });
       }
     },
   };

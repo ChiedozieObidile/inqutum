@@ -3,6 +3,8 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import routes from './routes';
 import { pool } from './config/database';
+import { emailService } from './services/email.service';
+import { PostgresCheckpointStore } from './recovery/side-effect-checkpoint';
 import { validateStellarConfig, SELLER_PUBLIC_KEY } from './config/stellar';
 import paymentMonitorService from './services/payment-monitor.service';
 import { configuredFrontendOrigins, corsOptions } from './config/runtime';
@@ -12,21 +14,40 @@ import { correlationMiddleware } from './observability/telemetry';
 import invoiceService from './services/invoice.service';
 import { JobQueue, JobWorker } from './jobs/worker';
 import { PostgresJobStore } from './jobs/postgres-job-store';
-import { registerJobHandlers, startExpiryScheduler } from './jobs/runtime';
+import { registerJobHandlers, scheduleReconciliation, startExpiryScheduler } from './jobs/runtime';
+import { ReconciliationService } from './ops/reconciliation';
+import { publicStatusService } from './ops/public-status';
 import { buildUserSafeErrorResponse, classifyError } from './errors/error-taxonomy';
+import { sendProblemDetails } from './errors/problem-details';
+import { validateEnvironment } from './config/env-validator';
+import { strictInputLimitsMiddleware } from './security/input-limits';
 
 dotenv.config();
 
+const envCheck = validateEnvironment(process.env, { strict: process.env.NODE_ENV === 'production' });
+if (envCheck.issues.length > 0 && process.env.NODE_ENV !== 'test') {
+  console.warn(`⚠️ Configuration warnings detected:\n  - ${envCheck.issues.join('\n  - ')}`);
+}
+
 const app: Application = express();
-const PORT = process.env.PORT || 3001;
+const PORT = envCheck.validated.PORT || process.env.PORT || 3001;
 
 // Background jobs: the expiry sweep runs through the worker framework. Set
 // JOBS_EMBEDDED_WORKER=false to run workers only via `npm run worker`.
 const jobStore = new PostgresJobStore(pool);
-const jobWorker = registerJobHandlers(new JobWorker({ store: jobStore }), {
+// Invoice-email checkpoints must survive a restart, so they live in Postgres (#425).
+emailService.useCheckpointStore(new PostgresCheckpointStore(pool));
+const jobWorker = registerJobHandlers(new JobWorker({ store: jobStore, gate: (type) => publicStatusService.backgroundGate(type).run }), {
   expirePendingInvoices: () => invoiceService.markExpiredInvoices(),
+  // Detect-only: the job reports drift, repair stays a reviewed /ops/reconciliation apply.
+  reconcileProjections: () =>
+    new ReconciliationService({
+      storage: postgresInvoiceStorage,
+      auditLookup: (id) => postgresInvoiceStorage.getAuditEventsByInvoice(id),
+    }).scheduledCheck(),
 });
 let stopExpiryScheduler: (() => void) | null = null;
+let stopReconciliationScheduler: (() => void) | null = null;
 
 // Correlation ID & Latency Tracking
 app.use(correlationMiddleware());
@@ -36,8 +57,9 @@ app.use(securityHeaders());
 
 app.use(cors(corsOptions()));
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '100kb' }));
+app.use(express.urlencoded({ extended: true, limit: '100kb', parameterLimit: 20 }));
+app.use(strictInputLimitsMiddleware());
 
 app.use((req: Request, res: Response, next: NextFunction) => {
   console.log(`${new Date().toISOString()} [${req.correlationId}] - ${req.method} ${req.path}`);
@@ -63,11 +85,14 @@ app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
   const status = (err as any).code === 'CORS_ORIGIN_DENIED' ? 403 : classified.httpStatus || 500;
   const payload = buildUserSafeErrorResponse(err, req.correlationId);
 
-  res.status(status).json(payload);
+  sendProblemDetails(res, status, {
+    ...payload,
+    code: (err as any).code === 'CORS_ORIGIN_DENIED' ? 'CORS_ORIGIN_DENIED' : payload.code,
+  });
 });
 
 app.use((req: Request, res: Response) => {
-  res.status(404).json({
+  sendProblemDetails(res, 404, {
     success: false,
     code: 'NOT_FOUND',
     error: 'Endpoint not found',
@@ -91,6 +116,16 @@ async function initialize() {
     if (process.env.JOBS_EMBEDDED_WORKER !== 'false') {
       jobWorker.start();
       stopExpiryScheduler = startExpiryScheduler(new JobQueue(jobStore));
+      // Opt-in: set RECONCILIATION_INTERVAL_MS (e.g. 900000) to schedule detect-only runs.
+      const reconcileEvery = Number(process.env.RECONCILIATION_INTERVAL_MS);
+      if (Number.isFinite(reconcileEvery) && reconcileEvery > 0) {
+        const queue = new JobQueue(jobStore);
+        const tick = () => scheduleReconciliation(queue, new Date(), reconcileEvery).catch((err) => console.error('[jobs] failed to schedule reconciliation:', err));
+        void tick();
+        const timer = setInterval(tick, reconcileEvery);
+        timer.unref?.();
+        stopReconciliationScheduler = () => clearInterval(timer);
+      }
     }
   } catch (error) {
     console.error('Failed to initialize:', error);
@@ -123,6 +158,7 @@ process.on('SIGTERM', async () => {
   paymentMonitorService.stop();
   jobWorker.stop();
   stopExpiryScheduler?.();
+  stopReconciliationScheduler?.();
   await pool.end();
   process.exit(0);
 });
@@ -132,6 +168,7 @@ process.on('SIGINT', async () => {
   paymentMonitorService.stop();
   jobWorker.stop();
   stopExpiryScheduler?.();
+  stopReconciliationScheduler?.();
   await pool.end();
   process.exit(0);
 });

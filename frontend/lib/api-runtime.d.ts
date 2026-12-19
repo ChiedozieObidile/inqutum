@@ -5,14 +5,25 @@ export interface ApiConfig {
 }
 
 export class ApiUnavailableError extends Error {
-  code: 'API_UNREACHABLE';
+  code: string;
   retryable: true;
+  status?: number;
+  correlationId?: string;
+  degraded?: boolean;
+  retryAfterSeconds?: number;
+  degradedDependency?: string;
+  degradedCapability?: string;
 }
 
 export class ApiRequestError extends Error {
   code: string;
   status?: number;
   retryable: boolean;
+  category?: string;
+  recoveryAction?: string;
+  remediation?: string[];
+  correlationId?: string;
+  retryAfterSeconds?: number;
 }
 
 export const LOCAL_API_URL: string;

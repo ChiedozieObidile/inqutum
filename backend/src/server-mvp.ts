@@ -13,16 +13,28 @@ import { createNotificationRouter } from './routes/notification.routes';
 import { createObservabilityRouter } from './routes/observability.routes';
 import memoryInvoiceStorage from './storage/memory-invoice-storage';
 import { configuredFrontendOrigins, corsOptions } from './config/runtime';
-import { healthHandler, readinessHandler } from './health';
+import { healthHandler, readinessHandler, dependencyHealthHandler } from './health';
+import { publicStatusHandler, publicStatusService } from './ops/public-status';
 import { securityHeaders } from './security/content-safety';
 import { correlationMiddleware } from './observability/telemetry';
 import { buildUserSafeErrorResponse, classifyError } from './errors/error-taxonomy';
+import { sendProblemDetails } from './errors/problem-details';
+
+import { validateEnvironment } from './config/env-validator';
+import { VERIFICATION_CONTRACT_VERSION } from './services/payment-verification';
+import { strictInputLimitsMiddleware } from './security/input-limits';
 
 // Load environment variables
 dotenv.config();
 
+// Validate startup environment and secrets safely
+const envCheck = validateEnvironment(process.env, { strict: process.env.NODE_ENV === 'production' });
+if (envCheck.issues.length > 0 && process.env.NODE_ENV !== 'test') {
+  console.warn(`⚠️ Configuration warnings detected:\n  - ${envCheck.issues.join('\n  - ')}`);
+}
+
 const app: Application = express();
-const PORT = process.env.PORT || 3001;
+const PORT = envCheck.validated.PORT || process.env.PORT || 3001;
 
 // Correlation ID & Latency Tracking
 app.use(correlationMiddleware());
@@ -33,8 +45,9 @@ app.use(securityHeaders());
 // Middleware
 app.use(cors(corsOptions()));
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '100kb' }));
+app.use(express.urlencoded({ extended: true, limit: '100kb', parameterLimit: 20 }));
+app.use(strictInputLimitsMiddleware());
 
 // Request logging
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -55,7 +68,9 @@ app.get('/', (req: Request, res: Response) => {
 
 // Health check
 app.get('/api/health', healthHandler(memoryInvoiceStorage.mode));
+app.get('/api/health/dependencies', dependencyHealthHandler());
 app.get('/api/ready', readinessHandler(memoryInvoiceStorage.mode));
+app.get('/api/status', publicStatusHandler(publicStatusService));
 
 // Invoice, Audit & Observability routes
 app.use('/api', createInvoiceRouter({ storage: memoryInvoiceStorage }));
@@ -88,12 +103,15 @@ app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
   const status = (err as any).code === 'CORS_ORIGIN_DENIED' ? 403 : classified.httpStatus || 500;
   const payload = buildUserSafeErrorResponse(err, req.correlationId);
 
-  res.status(status).json(payload);
+  sendProblemDetails(res, status, {
+    ...payload,
+    code: (err as any).code === 'CORS_ORIGIN_DENIED' ? 'CORS_ORIGIN_DENIED' : payload.code,
+  });
 });
 
 // 404 handler
 app.use((req: Request, res: Response) => {
-  res.status(404).json({
+  sendProblemDetails(res, 404, {
     success: false,
     code: 'NOT_FOUND',
     error: 'Endpoint not found',

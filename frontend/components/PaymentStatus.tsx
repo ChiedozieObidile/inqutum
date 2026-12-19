@@ -1,7 +1,14 @@
 'use client';
 
-import { CheckCircle, XCircle, Clock, Loader2 } from 'lucide-react';
+import { CheckCircle, XCircle, Clock } from 'lucide-react';
 import { getExplorerTransactionUrl } from '@/lib/stellar';
+import {
+  getStatusDisplayInfo,
+  getStatusAccessibilityAttrs,
+  explorerTxHash,
+  type PaymentStatusIcon,
+} from '@/lib/payment-status-contract';
+import { Boundary } from './Boundary';
 
 interface PaymentStatusProps {
   status: 'PENDING' | 'PAID' | 'EXPIRED' | 'CANCELLED';
@@ -10,55 +17,35 @@ interface PaymentStatusProps {
   compact?: boolean;
 }
 
-export default function PaymentStatus({ status, txHash, compact = false }: PaymentStatusProps) {
-  const getStatusIcon = () => {
-    switch (status) {
-      case 'PAID':
-        return <CheckCircle className="w-16 h-16 text-green-500" />;
-      case 'EXPIRED':
-        return <XCircle className="w-16 h-16 text-red-500" />;
-      case 'CANCELLED':
-        return <XCircle className="w-16 h-16 text-gray-500" />;
-      default:
-        return <Clock className="w-16 h-16 text-yellow-500" />;
-    }
-  };
+const STATUS_ICONS: Record<PaymentStatusIcon, typeof CheckCircle> = {
+  'check-circle': CheckCircle,
+  'x-circle': XCircle,
+  clock: Clock,
+};
 
-  const getStatusMessage = () => {
-    switch (status) {
-      case 'PAID':
-        return {
-          title: 'Payment Successful!',
-          description: 'This invoice has been paid.',
-          color: 'text-green-600',
-        };
-      case 'EXPIRED':
-        return {
-          title: 'Invoice Expired',
-          description: 'The payment window ended. This record remains available for reference.',
-          color: 'text-red-600',
-        };
-      case 'CANCELLED':
-        return {
-          title: 'Invoice Cancelled',
-          description: 'This invoice has been cancelled.',
-          color: 'text-gray-600',
-        };
-      default:
-        return {
-          title: 'Waiting for Payment',
-          description: 'Complete the payment to proceed.',
-          color: 'text-yellow-600',
-        };
-    }
-  };
+/*
+ * Contract (issue #168), shared with lib/payment-status-contract.js:
+ * - Title, description, colour and icon come from STATUS_DISPLAY, so the
+ *   component and its regression tests cannot drift.
+ * - Status is normalised first, so API casing drift ("paid") renders the
+ *   right state. An unrecognised value renders the PENDING treatment and
+ *   never claims the payment succeeded.
+ * - The full card is a polite atomic status region; compact mode is not.
+ * - The explorer link renders only for a non-blank string txHash.
+ */
+function PaymentStatus({ status, txHash, compact = false }: PaymentStatusProps) {
+  const statusInfo = getStatusDisplayInfo(status);
+  const Icon = STATUS_ICONS[statusInfo.icon];
+  const linkHash = explorerTxHash(txHash);
 
-  const statusInfo = getStatusMessage();
   return (
-    <div className={compact ? 'pay-status-compact text-center' : 'card text-center'}>
+    <div
+      className={compact ? 'pay-status-compact text-center' : 'card text-center'}
+      {...getStatusAccessibilityAttrs(compact)}
+    >
       <div className="flex flex-col items-center gap-4">
-        {!compact && getStatusIcon()}
-        
+        {!compact && <Icon className={`w-16 h-16 ${statusInfo.iconColor}`} aria-hidden="true" />}
+
         <div>
           <h2 className={`text-2xl font-bold ${statusInfo.color}`}>
             {statusInfo.title}
@@ -66,17 +53,26 @@ export default function PaymentStatus({ status, txHash, compact = false }: Payme
           <p className="text-gray-600 mt-2">{statusInfo.description}</p>
         </div>
 
-        {txHash && (
+        {linkHash && (
           <a
-            href={getExplorerTransactionUrl(txHash)}
+            href={getExplorerTransactionUrl(linkHash)}
             target="_blank"
             rel="noopener noreferrer"
             className="btn btn-outline mt-4"
           >
             View on Stellar Explorer
+            <span className="sr-only"> (opens in a new tab)</span>
           </a>
         )}
       </div>
     </div>
+  );
+}
+
+export default function BoundaryWrappedPaymentStatus(props: PaymentStatusProps) {
+  return (
+    <Boundary name="PaymentStatus" fallbackMessage="Failed to load payment status">
+      <PaymentStatus {...props} />
+    </Boundary>
   );
 }

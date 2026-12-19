@@ -7,6 +7,7 @@ import {
   resolveApiConfig,
   toApiError,
 } from './api-runtime';
+import { ensureRequestCorrelationId, extractCorrelationId } from './correlation';
 
 const USE_MOCK_API = process.env.NEXT_PUBLIC_USE_MOCK === 'true';
 export const API_CONFIG = resolveApiConfig(
@@ -23,11 +24,33 @@ const api = axios.create({
   },
 });
 
+api.interceptors.request.use((config) => {
+  ensureRequestCorrelationId(config);
+  return config;
+});
+
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    const serverCorrelationId = extractCorrelationId(response);
+    if (
+      serverCorrelationId &&
+      response.data &&
+      typeof response.data === 'object' &&
+      !Array.isArray(response.data) &&
+      !response.data.correlationId
+    ) {
+      response.data.correlationId = serverCorrelationId;
+    }
+    return response;
+  },
   (error) => {
     const normalized = toApiError(error);
-    console.error('API Error:', normalized.code, normalized.message);
+    console.error(
+      'API Error:',
+      normalized.code,
+      normalized.message,
+      normalized.correlationId ? `[correlationId=${normalized.correlationId}]` : ''
+    );
     return Promise.reject(normalized);
   }
 );
@@ -93,6 +116,21 @@ export const invoiceApi = USE_MOCK_API ? mockInvoiceApi : {
     });
     return response.data;
   },
+
+  getEmailPreview: async (id: string, type?: 'payment_request' | 'payment_proof') => {
+    const response = await api.get(`/invoices/${id}/email-preview`, {
+      params: type ? { type } : undefined,
+    });
+    return response.data;
+  },
+
+  sendEmail: async (
+    id: string,
+    data?: { templateType?: 'payment_request' | 'payment_proof'; recipientEmail?: string }
+  ) => {
+    const response = await api.post(`/invoices/${id}/send-email`, data || {});
+    return response.data;
+  },
 };
 
 // Stellar APIs
@@ -133,6 +171,14 @@ export const healthCheck = USE_MOCK_API ? mockHealthCheck : async () => {
   }
   const response = await api.get('/health');
   return response.data;
+};
+
+// Public service status (#254). Mock mode and unconfigured APIs report operational;
+// a backend without /status rejects, and the caller treats that as "no banner".
+export const getPublicStatus = async (): Promise<unknown> => {
+  if (USE_MOCK_API || !API_CONFIG.configured) return { state: 'operational' };
+  const response = await api.get('/status');
+  return response.data?.data;
 };
 
 export { apiErrorMessage, isApiUnavailableError };

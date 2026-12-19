@@ -5,6 +5,7 @@ import { CreateInvoiceInput } from '../utils/validation';
 import type { InvoiceStats } from '../storage/invoice-stats';
 import { calculateInvoiceExpiry } from '../domain/invoice-expiry';
 import type { InvoiceCursor } from '../storage/invoice-cursor';
+import { ConflictError } from '../concurrency/optimistic-lock';
 
 // PostgreSQL invoice service. Kept behaviourally identical to
 // InvoiceMemoryService so callers that go through the shared InvoiceStorage
@@ -41,6 +42,7 @@ export interface Invoice {
   paidAt?: Date;
   expiresAt: Date;
   metadata?: any;
+  version?: number;
 }
 
 export class InvoiceService {
@@ -62,8 +64,8 @@ export class InvoiceService {
       INSERT INTO invoices (
         id, seller_public_key, seller_name, seller_email, amount,
         asset_code, asset_issuer, memo, description, customer_name,
-        customer_email, status, expires_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        customer_email, status, expires_at, version
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1)
       RETURNING *
     `;
 
@@ -130,26 +132,42 @@ export class InvoiceService {
     invoiceId: string,
     txHash: string,
     payerPublicKey: string,
-    payerInfo?: { payerName?: string; payerEmail?: string }
+    payerInfo?: { payerName?: string; payerEmail?: string },
+    expectedVersion?: number
   ): Promise<Invoice> {
-    const query = `
-      UPDATE invoices 
-      SET status = 'PAID', payment_tx_hash = $2, payer_public_key = $3, paid_at = NOW(),
-          payer_name = $4, payer_email = $5
-      WHERE id = $1 AND status = 'PENDING' AND expires_at > NOW()
-      RETURNING *
-    `;
+    let query: string;
+    let params: any[];
+
+    if (expectedVersion !== undefined) {
+      query = `
+        UPDATE invoices
+        SET status = 'PAID', payment_tx_hash = $2, payer_public_key = $3, paid_at = NOW(),
+            payer_name = $4, payer_email = $5, version = version + 1
+        WHERE id = $1 AND status = 'PENDING' AND expires_at > NOW() AND version = $6
+        RETURNING *
+      `;
+      params = [invoiceId, txHash, payerPublicKey, payerInfo?.payerName || null, payerInfo?.payerEmail || null, expectedVersion];
+    } else {
+      query = `
+        UPDATE invoices
+        SET status = 'PAID', payment_tx_hash = $2, payer_public_key = $3, paid_at = NOW(),
+            payer_name = $4, payer_email = $5, version = version + 1
+        WHERE id = $1 AND status = 'PENDING' AND expires_at > NOW()
+        RETURNING *
+      `;
+      params = [invoiceId, txHash, payerPublicKey, payerInfo?.payerName || null, payerInfo?.payerEmail || null];
+    }
 
     try {
-      const result = await this.db.query(query, [
-        invoiceId,
-        txHash,
-        payerPublicKey,
-        payerInfo?.payerName || null,
-        payerInfo?.payerEmail || null,
-      ]);
+      const result = await this.db.query(query, params);
 
       if (result.rows.length === 0) {
+        if (expectedVersion !== undefined) {
+          const check = await this.db.query('SELECT version FROM invoices WHERE id = $1', [invoiceId]);
+          if (check.rows.length > 0) {
+            throw new ConflictError(check.rows[0].version, expectedVersion);
+          }
+        }
         throw new Error('Invoice not found, expired, or already processed');
       }
 
@@ -162,6 +180,9 @@ export class InvoiceService {
 
       return this.mapRowToInvoice(result.rows[0]);
     } catch (error: any) {
+      if (error instanceof ConflictError) {
+        throw error;
+      }
       console.error('Error marking invoice as paid:', error);
       throw new Error(`Failed to update invoice: ${error.message}`);
     }
@@ -221,20 +242,108 @@ export class InvoiceService {
   }
 
   /**
-   * Cancel an invoice
+   * Apply a merged editable-field delta to a PENDING invoice (#522).
+   * Only non-financial columns are ever set here; settlement columns are
+   * untouchable by construction (the resolver rejects them first).
    */
-  async cancelInvoice(invoiceId: string): Promise<Invoice> {
+  async updateInvoice(
+    invoiceId: string,
+    changes: Partial<{
+      description: string | undefined;
+      customerName: string | undefined;
+      customerEmail: string | undefined;
+      sellerName: string | undefined;
+      sellerEmail: string | undefined;
+      metadata: unknown;
+      expiresAt: Date;
+    }>,
+    expectedVersion?: number
+  ): Promise<Invoice> {
     await this.markExpiredInvoices();
+
+    const editable = ['description', 'customerName', 'customerEmail', 'sellerName', 'sellerEmail', 'metadata', 'expiresAt'] as const;
+    const set: string[] = [];
+    const params: any[] = [];
+    for (const field of editable) {
+      if (changes && Object.prototype.hasOwnProperty.call(changes, field)) {
+        params.push(
+          field === 'expiresAt' ? (changes.expiresAt as Date).toISOString()
+            : field === 'metadata' ? JSON.stringify(changes.metadata ?? null)
+              : (changes as any)[field] ?? null
+        );
+        const column = { description: 'description', customerName: 'customer_name', customerEmail: 'customer_email', sellerName: 'seller_name', sellerEmail: 'seller_email', metadata: 'metadata', expiresAt: 'expires_at' }[field];
+        set.push(`${column} = $${params.length}`);
+      }
+    }
+    if (set.length === 0) {
+      const existing = await this.getInvoiceById(invoiceId);
+      if (!existing) throw new Error('Invoice not found or already processed');
+      return existing;
+    }
+
+    params.push(invoiceId);
+    const idParam = params.length;
+    const versionClause = expectedVersion !== undefined ? ` AND version = $${params.length + 1}` : '';
+    if (expectedVersion !== undefined) params.push(expectedVersion);
     const query = `
-      UPDATE invoices 
-      SET status = 'CANCELLED'
-      WHERE id = $1 AND status = 'PENDING'
+      UPDATE invoices
+      SET ${set.join(', ')}, version = version + 1
+      WHERE id = $${idParam} AND status = 'PENDING'${versionClause}
       RETURNING *
     `;
 
-    const result = await this.db.query(query, [invoiceId]);
+    const result = await this.db.query(query, params);
+    if (result.rows.length === 0) {
+      if (expectedVersion !== undefined) {
+        const check = await this.db.query('SELECT version, status FROM invoices WHERE id = $1', [invoiceId]);
+        if (check.rows.length > 0) {
+          if (check.rows[0].version !== expectedVersion) {
+            throw new ConflictError(check.rows[0].version, expectedVersion);
+          }
+          throw new Error(`Invoice is in terminal status '${check.rows[0].status}'`);
+        }
+      }
+      throw new Error('Invoice not found or already processed');
+    }
+    return this.mapRowToInvoice(result.rows[0]);
+  }
+
+  /**
+   * Cancel an invoice
+   */
+  async cancelInvoice(invoiceId: string, expectedVersion?: number): Promise<Invoice> {
+    await this.markExpiredInvoices();
+
+    let query: string;
+    let params: any[];
+
+    if (expectedVersion !== undefined) {
+      query = `
+        UPDATE invoices
+        SET status = 'CANCELLED', version = version + 1
+        WHERE id = $1 AND status = 'PENDING' AND version = $2
+        RETURNING *
+      `;
+      params = [invoiceId, expectedVersion];
+    } else {
+      query = `
+        UPDATE invoices
+        SET status = 'CANCELLED', version = version + 1
+        WHERE id = $1 AND status = 'PENDING'
+        RETURNING *
+      `;
+      params = [invoiceId];
+    }
+
+    const result = await this.db.query(query, params);
 
     if (result.rows.length === 0) {
+      if (expectedVersion !== undefined) {
+        const check = await this.db.query('SELECT version FROM invoices WHERE id = $1', [invoiceId]);
+        if (check.rows.length > 0) {
+          throw new ConflictError(check.rows[0].version, expectedVersion);
+        }
+      }
       throw new Error('Invoice not found or already processed');
     }
 
@@ -290,6 +399,18 @@ export class InvoiceService {
     `;
 
     await this.db.query(query, [invoiceId, eventType, JSON.stringify(eventData)]);
+  }
+
+  async getAllInvoices(filter?: { status?: string }): Promise<Invoice[]> {
+    let query = 'SELECT * FROM invoices';
+    const params: any[] = [];
+    if (filter?.status) {
+      query += ' WHERE status = $1';
+      params.push(filter.status);
+    }
+    query += ' ORDER BY created_at DESC';
+    const result = await this.db.query(query, params);
+    return result.rows.map((row) => this.mapRowToInvoice(row));
   }
 
   /**
@@ -375,6 +496,7 @@ export class InvoiceService {
       paidAt: row.paid_at,
       expiresAt: row.expires_at,
       metadata: row.metadata,
+      version: row.version ?? 1,
     };
   }
 }

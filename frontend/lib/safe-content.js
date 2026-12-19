@@ -26,17 +26,24 @@ const FORMULA_TRIGGER = /^[=+\-@\t\r]/;
 /**
  * One CSV cell: always quoted, embedded quotes doubled, and spreadsheet
  * formula prefixes (= + - @ tab CR) neutralised with a leading apostrophe.
- * Numbers are written as-is.
+ * Numbers are written as-is. Non-finite numbers become empty strings (#178).
  */
 function csvCell(value) {
   if (value === null || value === undefined) return '""';
-  if (typeof value === 'number') return `"${value}"`;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? `"${value}"` : '""';
+  }
   let text = String(value);
   if (FORMULA_TRIGGER.test(text)) text = `'${text}`;
   return `"${text.replace(/"/g, '""')}"`;
 }
 
-/** Returns the URL if it is plain https, otherwise null. No credentials, no javascript:/data: schemes. */
+/**
+ * Returns the URL if it is plain https, otherwise null.
+ * Rejects: credentials, javascript:/data: schemes, whitespace, control chars,
+ * backslashes, non-string inputs, and bare or malformed hostnames such as
+ * `https://.com` or `https://example..com` (#178).
+ */
 function safeExternalUrl(value) {
   if (typeof value !== 'string') return null;
   const raw = value.trim();
@@ -44,6 +51,13 @@ function safeExternalUrl(value) {
   try {
     const url = new URL(raw);
     if (url.protocol !== 'https:' || url.username || url.password || !url.hostname) return null;
+    const labels = url.hostname.split('.');
+    if (labels.length < 2) return null;
+    // Every label must be non-empty and start/end alphanumerically; the final
+    // label must look like a TLD. This rejects `.com`, `example..com` and
+    // `example.com.` while still accepting punycode labels.
+    if (labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label))) return null;
+    if (labels[labels.length - 1].length < 2) return null;
     return url.toString();
   } catch {
     return null;
@@ -79,7 +93,12 @@ const MAILTO_ADDRESS = /^[A-Za-z0-9._+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.
  */
 function buildMailtoUrl(address, subject, body) {
   if (typeof address !== 'string' || !MAILTO_ADDRESS.test(address.trim())) return null;
-  return `mailto:${address.trim()}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  // Subject/body are declared as strings; defend against odd runtime inputs so a
+  // nullish or numeric value can never leak "undefined"/"NaN" into the link and
+  // misrepresent invoice/payment-proof state (issue #153).
+  const subj = typeof subject === 'string' ? subject : '';
+  const bod = typeof body === 'string' ? body : '';
+  return `mailto:${address.trim()}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(bod)}`;
 }
 
 /**

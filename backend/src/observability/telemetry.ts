@@ -3,10 +3,45 @@
  *
  * Implements latency measurement, failure rate tracking, business-critical conversion funnels,
  * correlation ID propagation, and sensitive value redaction (private keys, secrets, tokens).
+ *
+ * High-cardinality telemetry protection (operational notes):
+ * - Failure mode: an attacker hitting many distinct unmatched URL paths (or
+ *   triggering many distinct error codes) could otherwise grow
+ *   `MetricsRegistry`'s label-keyed maps without bound, exhausting memory
+ *   and drowning real signal in dashboards.
+ * - Mitigation: `sanitizeLabelValue` collapses dynamic path/ID-like segments
+ *   to a placeholder before they become part of a metric label, and
+ *   `boundedIncrement` caps each affected map at `MAX_METRIC_CARDINALITY`
+ *   (500) distinct keys, folding anything beyond that into a single
+ *   `__cardinality_overflow__` bucket rather than a new entry.
+ * - Rollback: both are purely additive to existing label construction; a
+ *   revert is a simple code revert with no schema or data migration.
  */
 
 import { Request, Response, NextFunction } from 'express';
 import { performance } from 'perf_hooks';
+import { sanitizeObject } from '../security/redaction';
+import {
+  CORRELATION_ID_HEADER,
+  normalizeCorrelationId,
+  runWithCorrelationContext,
+  getCorrelationId,
+  getCorrelationContext,
+  isValidCorrelationId,
+  generateCorrelationId,
+  createCorrelationHeaders,
+} from './correlation';
+
+export {
+  CORRELATION_ID_HEADER,
+  normalizeCorrelationId,
+  runWithCorrelationContext,
+  getCorrelationId,
+  getCorrelationContext,
+  isValidCorrelationId,
+  generateCorrelationId,
+  createCorrelationHeaders,
+};
 
 // Extend Express Request interface to carry correlationId & startTime
 declare global {
@@ -34,53 +69,46 @@ export interface StructuredLogEntry {
   metadata?: Record<string, any>;
 }
 
-// Regex patterns for sensitive value detection and redaction
-const SECRET_KEY_PATTERN = /\bS[A-Z0-9]{55}\b/g;
-const BEARER_TOKEN_PATTERN = /Bearer\s+([A-Za-z0-9\-._~+/]+=*)/gi;
-const PRIVATE_KEY_BLOCK_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]+-----END [A-Z ]*PRIVATE KEY-----/g;
-const PASSWORD_FIELD_PATTERN = /"?(password|secret|apiKey|api_secret|auth_token)"?\s*:\s*"[^"]+"/gi;
-
 /**
  * Recursively sanitize an object or string, masking sensitive cryptographic secrets
  * and credentials while preserving public identifiers (G-addresses, tx hashes, invoice IDs).
  */
 export function sanitizeForLogging(data: any): any {
-  if (data === null || data === undefined) {
-    return data;
-  }
+  return sanitizeObject(data);
+}
 
-  if (typeof data === 'string') {
-    return data
-      .replace(SECRET_KEY_PATTERN, 'S[REDACTED_SECRET_KEY]')
-      .replace(BEARER_TOKEN_PATTERN, 'Bearer [REDACTED_TOKEN]')
-      .replace(PRIVATE_KEY_BLOCK_PATTERN, '[REDACTED_PRIVATE_KEY]')
-      .replace(PASSWORD_FIELD_PATTERN, '"$1":"[REDACTED]"');
-  }
+/**
+ * Collapse high-cardinality, attacker-influenceable label segments (e.g. raw
+ * unmatched URL paths) into a bounded, dashboard-friendly placeholder, so a
+ * flood of distinct paths/codes cannot grow metric label sets unboundedly.
+ */
+export function sanitizeLabelValue(value: string, maxLength = 80): string {
+  if (!value) return value;
+  const collapsed = value
+    // UUID-like segments
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ':id')
+    // long hex/alphanumeric segments (hashes, keys, tokens embedded in a path)
+    .replace(/\b[0-9a-zA-Z]{16,}\b/g, ':id')
+    // purely numeric path segments
+    .replace(/\/\d+(?=\/|$)/g, '/:id');
+  return collapsed.length > maxLength ? collapsed.slice(0, maxLength) + '...' : collapsed;
+}
 
-  if (Array.isArray(data)) {
-    return data.map(sanitizeForLogging);
-  }
+/** Shared bucket key for labels that exceed the per-metric cardinality cap. */
+const CARDINALITY_OVERFLOW_KEY = '__cardinality_overflow__';
 
-  if (typeof data === 'object') {
-    const sanitized: Record<string, any> = {};
-    for (const [key, value] of Object.entries(data)) {
-      const lowerKey = key.toLowerCase();
-      if (
-        lowerKey.includes('secret') ||
-        lowerKey.includes('password') ||
-        lowerKey.includes('authorization') ||
-        lowerKey.includes('privatekey') ||
-        lowerKey.includes('token')
-      ) {
-        sanitized[key] = '[REDACTED]';
-      } else {
-        sanitized[key] = sanitizeForLogging(value);
-      }
-    }
-    return sanitized;
+/**
+ * Bounds a Map-based counter's cardinality: once `map` already holds
+ * `maxCardinality` distinct keys, any *new* key is folded into a shared
+ * overflow bucket instead of growing the map further, so abusive traffic
+ * with always-novel labels cannot exhaust memory.
+ */
+function boundedIncrement(map: Map<string, number>, key: string, maxCardinality: number): void {
+  if (!map.has(key) && map.size >= maxCardinality) {
+    map.set(CARDINALITY_OVERFLOW_KEY, (map.get(CARDINALITY_OVERFLOW_KEY) || 0) + 1);
+    return;
   }
-
-  return data;
+  map.set(key, (map.get(key) || 0) + 1);
 }
 
 /**
@@ -163,6 +191,9 @@ export class OperationLatencyStats {
 export class MetricsRegistry {
   private static instance: MetricsRegistry;
 
+  /** Maximum distinct label combinations retained per bounded metric map. */
+  private static readonly MAX_METRIC_CARDINALITY = 500;
+
   private operationStats: Map<string, OperationLatencyStats> = new Map();
   private httpRequests: Map<string, number> = new Map();
   private errorCounts: Map<string, number> = new Map();
@@ -203,8 +234,8 @@ export class MetricsRegistry {
     stats.record(latency_ms, result === 'failure');
 
     if (error_code) {
-      const errKey = `${operation}:${error_code}`;
-      this.errorCounts.set(errKey, (this.errorCounts.get(errKey) || 0) + 1);
+      const errKey = `${operation}:${sanitizeLabelValue(error_code)}`;
+      boundedIncrement(this.errorCounts, errKey, MetricsRegistry.MAX_METRIC_CARDINALITY);
     }
 
     // Structured logging
@@ -231,8 +262,8 @@ export class MetricsRegistry {
   }
 
   recordHttpRequest(method: string, route: string, statusCode: number): void {
-    const key = `${method.toUpperCase()} ${route} ${statusCode}`;
-    this.httpRequests.set(key, (this.httpRequests.get(key) || 0) + 1);
+    const key = `${method.toUpperCase()} ${sanitizeLabelValue(route)} ${statusCode}`;
+    boundedIncrement(this.httpRequests, key, MetricsRegistry.MAX_METRIC_CARDINALITY);
   }
 
   recordFunnelStage(stage: 'invoice_created' | 'payment_page_viewed' | 'payment_initiated' | 'payment_verified'): void {
@@ -365,24 +396,27 @@ export const metrics = MetricsRegistry.getInstance();
  */
 export function correlationMiddleware() {
   return (req: Request, res: Response, next: NextFunction) => {
-    const headerCorrelationId = req.header('x-correlation-id') || req.header('x-request-id');
-    const correlationId =
-      headerCorrelationId && headerCorrelationId.trim().length > 0
-        ? headerCorrelationId.trim()
-        : `req-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 8)}`;
+    const rawHeader = req.header('x-correlation-id') ?? req.header('x-request-id');
+    const { correlationId, source } = normalizeCorrelationId(rawHeader, 'req');
 
     req.correlationId = correlationId;
     req.startTime = performance.now();
 
-    res.setHeader('X-Correlation-ID', correlationId);
+    res.setHeader(CORRELATION_ID_HEADER, correlationId);
 
     res.on('finish', () => {
-      const duration = req.startTime ? performance.now() - req.startTime : 0;
       const route = req.route?.path || req.baseUrl || req.path;
       metrics.recordHttpRequest(req.method, route, res.statusCode);
     });
 
-    next();
+    runWithCorrelationContext(
+      {
+        correlationId,
+        source: 'http',
+        incomingAccepted: source === 'incoming',
+      },
+      () => next()
+    );
   };
 }
 
@@ -397,7 +431,7 @@ export async function measureOperation<T>(
   metadata?: Record<string, any>
 ): Promise<T> {
   const start = performance.now();
-  const corrId = correlationId || `op-${Date.now().toString(36)}`;
+  const corrId = correlationId || getCorrelationId() || generateCorrelationId('op');
 
   try {
     const result = await fn();

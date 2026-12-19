@@ -1,12 +1,17 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { sendPayment, checkWalletConnection, requestWalletAccess } from '@/lib/stellar';
 import { toast } from 'sonner';
 import { Wallet, Loader2 } from 'lucide-react';
 import { invoiceApi } from '@/lib/api';
 import { showFreighterInstallPrompt } from '@/components/FreighterInstallPrompt';
-import { describeVerifyError, normalizePayerDetails } from '@/lib/payment-page-state';
+import { describeVerifyError } from '@/lib/payment-page-state';
+import {
+  WALLET_ERRORS,
+  validatePaymentRequest,
+  classifyPaymentError,
+} from '@/lib/payment-button-contract';
 
 interface PaymentButtonProps {
   destination: string;
@@ -42,41 +47,58 @@ export default function PaymentButton({
   onError,
 }: PaymentButtonProps) {
   const [loading, setLoading] = useState(false);
+  // `loading` only updates on the next render, so two clicks in the same tick
+  // could both start a payment. The ref closes that window synchronously.
+  const inFlightRef = useRef(false);
 
   const handlePayment = async () => {
-    if (invoiceStatus !== 'PENDING') {
-      const message = invoiceStatus === 'EXPIRED'
-        ? 'This invoice has expired and cannot be paid'
-        : 'This invoice is not available for payment';
-      toast.error(message);
-      onError?.(message);
+    if (loading) return;
+    if (inFlightRef.current) return;
+
+    const validation = validatePaymentRequest({
+      destination,
+      amount,
+      memo,
+      assetCode,
+      invoiceStatus,
+      payerName,
+      payerEmail,
+    });
+    if (!validation.ok) {
+      toast.error(validation.error);
+      onError?.(validation.error);
       return;
     }
 
-    // Payer details are validated by the shared state module, so the button,
-    // the page and the tests all agree on what a valid email is.
-    const payer = normalizePayerDetails({ payerName, payerEmail });
-    if (!payer.ok) {
-      toast.error(payer.error);
-      onError?.(payer.error);
-      return;
-    }
-
+    inFlightRef.current = true;
     setLoading(true);
     onStart?.();
 
     try {
-      const freighterInstalled = await checkWalletConnection();
+      let freighterInstalled = false;
+      try {
+        freighterInstalled = await checkWalletConnection();
+      } catch {
+        freighterInstalled = false;
+      }
       if (!freighterInstalled) {
         showFreighterInstallPrompt();
-        onError?.('Freighter is not installed');
+        toast.info('Non-Freighter wallet? Use the QR code or manual payment details below.', {
+          duration: 8000,
+        });
+        onError?.(WALLET_ERRORS.NOT_INSTALLED);
         return;
       }
 
-      const allowed = await requestWalletAccess();
+      let allowed = false;
+      try {
+        allowed = await requestWalletAccess();
+      } catch {
+        allowed = false;
+      }
       if (!allowed) {
-        toast.error('Freighter access was denied');
-        onError?.('Freighter access was denied');
+        toast.error(WALLET_ERRORS.ACCESS_DENIED);
+        onError?.(WALLET_ERRORS.ACCESS_DENIED);
         return;
       }
 
@@ -86,7 +108,7 @@ export default function PaymentButton({
       if (invoiceId) {
         toast.loading('Verifying payment...', { id: PAY_TOAST_ID });
         try {
-          await invoiceApi.verify(invoiceId, txHash, payer.value);
+          await invoiceApi.verify(invoiceId, txHash, validation.payer);
           toast.success('Payment verified', {
             id: PAY_TOAST_ID,
             description: `TX: ${txHash.slice(0, 8)}...${txHash.slice(-8)}`,
@@ -109,17 +131,18 @@ export default function PaymentButton({
       }
 
       onSuccess?.(txHash);
-    } catch (error: any) {
-      const missingTrustline =
-        assetCode !== 'XLM' && error.message?.toLowerCase().includes('trustline');
-      const title = missingTrustline ? `${assetCode} trustline required` : 'Payment failed';
+    } catch (error: unknown) {
+      // classifyPaymentError keeps string rejections (Freighter's usual shape)
+      // as well as Error messages, so the payer sees why the attempt failed.
+      const { title, description, duration } = classifyPaymentError(error, assetCode);
       toast.error(title, {
         id: PAY_TOAST_ID,
-        description: error.message || 'Try again',
-        duration: missingTrustline ? 10000 : undefined,
+        description,
+        duration,
       });
       onError?.(title);
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -128,19 +151,22 @@ export default function PaymentButton({
     <button
       type="button"
       onClick={handlePayment}
-      disabled={loading || !destination || !amount || invoiceStatus !== 'PENDING'}
+      // While a payment is in flight the button stays focusable (aria-disabled, guarded in
+      // handlePayment); `disabled` makes some browsers (Chromium) move focus to <body>.
+      disabled={!destination || !amount || invoiceStatus !== 'PENDING'}
+      aria-disabled={loading}
       aria-busy={loading}
       data-payment-state={loading ? 'processing' : 'ready'}
       className="btn btn-primary w-full flex items-center justify-center gap-2 text-lg py-4"
     >
       {loading ? (
         <>
-          <Loader2 className="w-6 h-6 animate-spin" />
+          <Loader2 className="w-6 h-6 animate-spin" aria-hidden="true" />
           Processing...
         </>
       ) : (
         <>
-          <Wallet className="w-6 h-6" />
+          <Wallet className="w-6 h-6" aria-hidden="true" />
           Pay with Freighter
         </>
       )}
