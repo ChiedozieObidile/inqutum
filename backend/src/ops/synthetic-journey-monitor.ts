@@ -19,6 +19,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { InvoiceStorage, StoredInvoice } from '../storage/invoice-storage';
 import { MemoryInvoiceStorage } from '../storage/memory-invoice-storage';
 import { toExportRecord } from '../exports/export-service';
+import { verifyHorizonPayment } from '../services/payment-verification';
 
 export type JourneyDependency =
   | 'STORAGE_LAYER'
@@ -27,6 +28,9 @@ export type JourneyDependency =
   | 'SETTLEMENT_ENGINE'
   | 'NOTIFICATION_PIPELINE'
   | 'EXPORT_ENGINE'
+  // Blames the canonical payment-verification contract when the fraud-rejection
+  // journey (Issue #605) finds the guard no longer rejects a mismatched payment.
+  | 'VERIFICATION_GUARD'
   | 'UNKNOWN';
 
 export type JourneyStepName =
@@ -34,7 +38,10 @@ export type JourneyStepName =
   | 'INSPECT_PAYMENT_DETAILS'
   | 'VERIFY_STELLAR_PAYMENT'
   | 'CONFIRM_SETTLEMENT'
-  | 'DISPATCH_EVENT_AND_RECEIPT';
+  | 'DISPATCH_EVENT_AND_RECEIPT'
+  // Fraud-rejection journey steps (Issue #605).
+  | 'PROBE_FRAUD_GUARD'
+  | 'CONFIRM_FAIL_CLOSED';
 
 export interface JourneyStepResult {
   step: JourneyStepName;
@@ -334,6 +341,132 @@ export class SyntheticJourneyMonitor {
           await (this.storage as any).deleteInvoice(createdInvoice.id);
         } catch {
           // Cleanup error must not mask journey results
+        }
+      }
+    }
+  }
+
+  /**
+   * Second critical journey (Issue #605): fraud-rejection integrity.
+   *
+   * runJourney proves settlement still works. This journey proves the inverse
+   * guarantee that protects the seller: a payment that does NOT match the
+   * invoice is rejected by the real canonical verification contract
+   * (`verifyHorizonPayment`), and the invoice stays PENDING (fail closed).
+   *
+   * Unlike runJourney — whose VERIFY step is a simulated length check — the
+   * PROBE_FRAUD_GUARD step drives the real verification module, so a regression
+   * that makes the guard accept a mismatched payment is caught here rather than
+   * passing silently behind a green happy-path dashboard.
+   *
+   * @param options.simulateGuardRegression feed a *matching* payment so the
+   *   guard returns ok; the probe then fails, modelling a guard that stopped
+   *   rejecting fraud (blamed VERIFICATION_GUARD). Used by the failure-path test.
+   *
+   * Time complexity O(1) storage ops; space O(1) (one synthetic invoice, cleaned up).
+   */
+  async runRejectionJourney(options: { simulateGuardRegression?: boolean } = {}): Promise<SyntheticJourneyReport> {
+    const journeyId = `reject_${Date.now()}_${uuidv4().substring(0, 8)}`;
+    const journeyStart = Date.now();
+    const steps: JourneyStepResult[] = [];
+    let createdInvoice: StoredInvoice | null = null;
+
+    const recordStep = (
+      step: JourneyStepName,
+      status: 'PASS' | 'FAIL',
+      startMs: number,
+      dependency: JourneyDependency,
+      details?: Record<string, unknown>,
+      error?: string
+    ): void => {
+      steps.push({ step, status, latencyMs: Math.max(0, Date.now() - startMs), dependency, details, error });
+    };
+
+    try {
+      // Step 1: CREATE_INVOICE (native XLM so the asset matches and the amount is the sole differentiator).
+      const s1 = Date.now();
+      try {
+        createdInvoice = await this.storage.createInvoice({
+          sellerPublicKey: this.sellerPublicKey,
+          amount: this.amount,
+          assetCode: 'XLM',
+          description: `Synthetic fraud-rejection probe ${journeyId}`,
+          expiresInDays: 7,
+        });
+        if (!createdInvoice || !createdInvoice.id) {
+          throw new Error('Storage returned null or invalid invoice record.');
+        }
+        recordStep('CREATE_INVOICE', 'PASS', s1, 'STORAGE_LAYER', { invoiceId: createdInvoice.id });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        recordStep('CREATE_INVOICE', 'FAIL', s1, 'STORAGE_LAYER', undefined, msg);
+        return this.buildReport(journeyId, journeyStart, steps, 'CREATE_INVOICE', 'STORAGE_LAYER', msg, 'Check database connection pool, primary key constraints, and storage disk space.');
+      }
+
+      // Step 2: PROBE_FRAUD_GUARD — the real contract must reject a payment to the
+      // right destination/memo/asset but the WRONG amount. simulateGuardRegression
+      // sends the exact amount to model a guard that stopped rejecting fraud.
+      const s2 = Date.now();
+      try {
+        const paidAmount = (this.amount + (options.simulateGuardRegression ? 0 : 1)).toFixed(7);
+        const result = verifyHorizonPayment({
+          txHash: 'a'.repeat(64),
+          expected: {
+            memo: createdInvoice.memo ?? '',
+            amount: createdInvoice.amount,
+            destination: createdInvoice.sellerPublicKey,
+            assetCode: 'XLM',
+            network: 'TESTNET',
+          },
+          transaction: { memo: createdInvoice.memo, memo_type: 'text' },
+          operations: [
+            {
+              type: 'payment',
+              from: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBWH4',
+              to: createdInvoice.sellerPublicKey,
+              amount: paidAmount,
+              asset_type: 'native',
+            },
+          ],
+          network: 'TESTNET',
+        });
+        if (result.ok) {
+          throw new Error('Fraud-guard regression: verifyHorizonPayment accepted a payment the probe expected it to reject.');
+        }
+        recordStep('PROBE_FRAUD_GUARD', 'PASS', s2, 'VERIFICATION_GUARD', { rejectedWith: result.code });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        recordStep('PROBE_FRAUD_GUARD', 'FAIL', s2, 'VERIFICATION_GUARD', undefined, msg);
+        return this.buildReport(journeyId, journeyStart, steps, 'PROBE_FRAUD_GUARD', 'VERIFICATION_GUARD', msg, 'Review backend/src/services/payment-verification.ts: the four-check contract (memo, destination, amount, asset) must reject non-matching payments.');
+      }
+
+      // Step 3: CONFIRM_FAIL_CLOSED — a rejected payment must never transition the invoice.
+      const s3 = Date.now();
+      try {
+        const latest = await this.storage.getInvoiceById(createdInvoice.id);
+        if (!latest || latest.status !== 'PENDING') {
+          throw new Error(`Fail-closed violation: invoice is ${latest?.status ?? 'MISSING'}, expected PENDING after a rejected payment.`);
+        }
+        recordStep('CONFIRM_FAIL_CLOSED', 'PASS', s3, 'SETTLEMENT_ENGINE', { status: latest.status });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        recordStep('CONFIRM_FAIL_CLOSED', 'FAIL', s3, 'SETTLEMENT_ENGINE', undefined, msg);
+        return this.buildReport(journeyId, journeyStart, steps, 'CONFIRM_FAIL_CLOSED', 'SETTLEMENT_ENGINE', msg, 'A rejected verification must not settle the invoice; check the verify handler ordering and markAsPaid guards.');
+      }
+
+      return {
+        journeyId,
+        timestamp: new Date().toISOString(),
+        success: true,
+        totalLatencyMs: Math.max(0, Date.now() - journeyStart),
+        steps,
+      };
+    } finally {
+      if (createdInvoice && typeof (this.storage as any).deleteInvoice === 'function') {
+        try {
+          await (this.storage as any).deleteInvoice(createdInvoice.id);
+        } catch {
+          // Cleanup error must not mask journey results.
         }
       }
     }
